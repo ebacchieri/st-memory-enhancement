@@ -1986,9 +1986,11 @@ async function onMessageReceived(chat_id) {
         try {
             handleEditStrInMessage(msg, idx, true);       
             console.log("tableedit applied");
-            const { eventSource, event_types, messageFormatting } = ctx;
-            try { eventSource.emit(event_types.MESSAGE_UPDATED, idx); } catch { }
-            try { eventSource.emit(event_types.MESSAGE_UPDATED, { id: idx, message: msg }); } catch { }
+            
+            const rendered = __renderMessageByIndex(idx);
+            if (!rendered) {
+                try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); } catch { }
+            }
             console.log("tableedit update emitted");
         }
         catch (e) {
