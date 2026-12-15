@@ -1984,7 +1984,10 @@ async function onMessageReceived(chat_id) {
     if (!enableMain) {
         st.inProgress = false;
         try {
-            handleEditStrInMessage(msg, idx, true);
+            handleEditStrInMessage(msg, idx, true);            
+            const { eventSource, event_types, messageFormatting } = ctx;
+            try { eventSource.emit(event_types.MESSAGE_UPDATED, idx); } catch { }
+            try { eventSource.emit(event_types.MESSAGE_UPDATED, { id: idx, message: msg }); } catch { }
         }
         catch (e) {
             console.warn('table edit parse failed:', e);
