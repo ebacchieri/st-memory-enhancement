@@ -1982,10 +1982,10 @@ async function onMessageReceived(chat_id) {
     const ctx = USER.getContext();
     const enableMain = S.enable_main_stage !== false;
     if (!enableMain) {
-        
+        if (msg.mes.includes('<tableedit>...</tableedit>')) return;
 
         try {
-            if (msg.mes.contains('<tableedit>...</tableedit>')) return;
+            
             handleEditStrInMessage(msg, idx, true);
             console.log("tableedit applied");
             
