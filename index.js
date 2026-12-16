@@ -1982,10 +1982,9 @@ async function onMessageReceived(chat_id) {
     const ctx = USER.getContext();
     const enableMain = S.enable_main_stage !== false;
     if (!enableMain) {
-        if (st.inProgress) return;
+        if (msg.mes.contains('<tableedit>...</tableedit>')) return;
         
         try {
-            st.inProgress = true;
             handleEditStrInMessage(msg, idx, true);       
             console.log("tableedit applied");
             const { eventSource, event_types, messageFormatting } = ctx;
@@ -1996,9 +1995,7 @@ async function onMessageReceived(chat_id) {
         catch (e) {
             console.warn('table edit parse failed:', e);
         }
-        finally {
-            st.inProgress = false;
-        }
+        
         updateSheetsView();
         return;
     }
