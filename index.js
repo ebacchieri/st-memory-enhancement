@@ -1983,11 +1983,12 @@ async function onMessageReceived(chat_id) {
     const enableMain = S.enable_main_stage !== false;
     if (!enableMain) {
         
-        
+
         try {
+            if (msg.mes.contains('<tableedit>...</tableedit>')) return;
             handleEditStrInMessage(msg, idx, true);
             console.log("tableedit applied");
-            if (msg.mes.contains('<tableedit>...</tableedit>')) return;
+            
             const { eventSource, event_types, messageFormatting } = ctx;
             try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, idx); } catch { }
             try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, { id: idx, message: msg }); } catch { }
