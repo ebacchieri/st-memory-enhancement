@@ -1987,11 +1987,7 @@ async function onMessageReceived(chat_id) {
             handleEditStrInMessage(msg, idx, true);       
             console.log("tableedit applied");
             
-            const rendered = __renderMessageByIndex(idx);
-            if (!rendered) {
-                try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); } catch { }
-            }
-            console.log("tableedit update emitted");
+           
         }
         catch (e) {
             console.warn('table edit parse failed:', e);
