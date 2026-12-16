@@ -1982,15 +1982,22 @@ async function onMessageReceived(chat_id) {
     const ctx = USER.getContext();
     const enableMain = S.enable_main_stage !== false;
     if (!enableMain) {
-        st.inProgress = false;
+        if (st.inProgress) return;
+        
         try {
+            st.inProgress = true;
             handleEditStrInMessage(msg, idx, true);       
             console.log("tableedit applied");
+            const { eventSource, event_types, messageFormatting } = ctx;
+            try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, idx); } catch { }
+            try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, { id: idx, message: msg }); } catch { }
             
-           
         }
         catch (e) {
             console.warn('table edit parse failed:', e);
+        }
+        finally {
+            st.inProgress = false;
         }
         updateSheetsView();
         return;
@@ -2543,7 +2550,7 @@ jQuery(async () => {
     functionToBeRegistered();
     executeTranslation();
 
-    APP.eventSource.on(APP.event_types.MESSAGE_RECEIVED, onMessageReceived);
+    APP.eventSource.on(APP.event_types.CHARACTER_MESSAGE_RENDERED, onMessageReceived);
     APP.eventSource.on(APP.event_types.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
     APP.eventSource.on(APP.event_types.CHAT_CHANGED, onChatChanged);
     APP.eventSource.on(APP.event_types.MESSAGE_EDITED, onMessageEdited);
