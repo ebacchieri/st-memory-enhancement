@@ -331,7 +331,7 @@ function appendBlockToAssistant(msgIndex, blockLabel, content, opts = {}) {
     //     ? `<${blockLabel}>\n\n${cleanedContent}\n\n</${blockLabel}>`
     //     : `<${blockLabel}>\n\`\`\`\n${cleanedContent}\n\`\`\`\n</${blockLabel}>`;
 
-    const block = `<${blockLabel}>\n\n${cleanedContent}\n\n</${blockLabel}>`;
+    const block = `${cleanedContent}`;
 
     // Append
     const prev = msg.mes || '';
@@ -763,7 +763,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
     let thinking_content = __stripTagBlocksFromText(text || '', __STAGE_INSTRUCTION_TAGS).trim();
 
     const ctx = USER.getContext();
-    const previousSummary = getLongTermSummary();
+    //const previousSummary = getLongTermSummary();
     const expand = (tpl, ctx) => __expandTemplateMacros(tpl, ctx);
     const maxAttemptsSetting = 5;
 
