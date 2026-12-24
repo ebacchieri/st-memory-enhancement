@@ -919,7 +919,6 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
 		let summaryPromptA = __cutBeforeSummarySep(rest).replace('<prompt>', () => wrapped);
 
 		const { text: summaryText } = await callStageWithRetry('summary', summaryPromptA, 'summary');
-		summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
 		let summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
 		appendBlockToAssistant(assistantIndex, 'summary', summaryResp || '(no summary)', { triggerTableEdit: true });
 		// let summaryPromptA = stmBase + '\n' + __wrapInstructionTag('summaryinstructions', summaryPrompt);
