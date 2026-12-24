@@ -37,17 +37,17 @@ window.__stm_ms_state = {
 };
 
 window.stMemoryEnhancement = window.stMemoryEnhancement || {};
-window.stMemoryEnhancement.cancelMultiStage = function(reason = 'user_cancel') {
+window.stMemoryEnhancement.cancelMultiStage = function (reason = 'user_cancel') {
     const st = window.__stm_ms_state;
     if (st.inProgress && st.controller) {
-        try { st.controller.abort(); } catch {}
+        try { st.controller.abort(); } catch { }
         st.inProgress = false;
         console.log('[MultiStage] Aborted multi-stage generation:', reason);
     }
 };
 
 function __stm_isInternalStageCall() {
-        return Number(window.__stm_ms_state?.internalCallDepth || 0) > 0;
+    return Number(window.__stm_ms_state?.internalCallDepth || 0) > 0;
 }
 async function __stm_withInternalStageCall(run) {
     const st = window.__stm_ms_state || (window.__stm_ms_state = {});
@@ -157,7 +157,7 @@ function __getLastUserMessageIndex() {
         for (let i = chat.length - 1; i >= 0; i--) {
             if (chat[i]?.is_user === true) return i;
         }
-    } catch {}
+    } catch { }
     return -1;
 }
 
@@ -321,7 +321,7 @@ function appendBlockToAssistant(msgIndex, blockLabel, content, opts = {}) {
     const S = USER.tableBaseSetting || {};
     let cleanedContent = (typeof content === 'string') ? content : String(content ?? '');
     if (blockLabel !== 'main') {
-       cleanedContent = cleanedContent.replace(/```/gi, '');
+        cleanedContent = cleanedContent.replace(/```/gi, '');
     }
     const msg = ctx.chat[msgIndex];
     if (!msg) return;
@@ -484,9 +484,12 @@ const applyReplaceInPlace = (target, regexOrText, replacement = '') => {
 function extractInstructionsFromChat(eventData) {
     const mpRe = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
     const tpRe = /<tpinstructions\b[^>]*>([\s\S]*?)<\/tpinstructions>/gi;
-
+    const npRe = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
+    const spRe = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
     const mpBlocks = [];
     const tpBlocks = [];
+    const npBlocks = [];
+    const spBlocks = [];
 
     for (let i = 0; i < eventData.chat.length; i++) {
         const msg = eventData.chat[i];
@@ -503,13 +506,28 @@ function extractInstructionsFromChat(eventData) {
             tpBlocks.push(inner);
             return '';
         });
+        // cut np blocks out of this message, collect inner text
+        msg.content = msg.content.replace(npRe, (_, inner) => {
+            npBlocks.push(inner);
+            return '';
+        });
+
+        // cut sp blocks out of this message, collect inner text
+        msg.content = msg.content.replace(spRe, (_, inner) => {
+            spBlocks.push(inner);
+            return '';
+        });
     }
 
     return {
         mp: mpBlocks.join('\n\n'),   // combined <mpinstructions> blocks
         tp: tpBlocks.join('\n\n'),   // combined <tpinstructions> blocks
+        np: npBlocks.join('\n\n'),   // combined <npinstructions> blocks
+        sp: spBlocks.join('\n\n'),   // combined <spinstructions> blocks
         mpBlocks,                    // individual blocks, if you need them
         tpBlocks,
+        npBlocks,
+        spBlocks,
     };
 }
 
@@ -527,11 +545,11 @@ function __applyThinkingInjection(eventData) {
         const thinkingContent = initThinkingData(eventData);
         if (!thinkingContent || !thinkingContent.trim()) return;
 
-         let lastUserIdx = -1;
-         for (let i = eventData.chat.length - 1; i >= 0; i--) {
-             if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
-         }
-        let { mp, tp } = extractInstructionsFromChat(eventData);
+        let lastUserIdx = -1;
+        for (let i = eventData.chat.length - 1; i >= 0; i--) {
+            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
+        }
+        let { mp, tp, np, sp } = extractInstructionsFromChat(eventData);
 
         const wrapped = __wrapInstructionTag('thinkinginstructions', thinkingContent.trim()).replace('<anchor>', tp);
         if (lastUserIdx !== -1) {
@@ -572,7 +590,7 @@ function __applyMemoryInjection(eventData, promptContent) {
         if (lastUserIdx !== -1) {
             const prev = eventData.chat[lastUserIdx].content || '';
             eventData.chat[lastUserIdx].content = `${prev}\n\n<prompt>`;
-        } 
+        }
     } catch (e) {
         console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
     }
@@ -799,7 +817,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
     }
 
     // We already have a default LLM response at assistantIndex; append our stages onto that message
-    
+
 
     // MAIN
     let mainResp = '';
@@ -829,7 +847,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
             appendBlockToAssistant(assistantIndex, 'main', mainResp, { triggerTableEdit: true });
         }
     }
-    
+
     // NARRATION
     let narrationResp = '';
     if (narrationTpl) {
@@ -838,7 +856,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
                 user: globalNames.userName,
                 char: globalNames.charName,
                 main: __stripTableEditBlocks(mainResp),
-                thinking: thinking_content    
+                thinking: thinking_content
             })
         ].filter(Boolean).join('\n\n');
         narrationPrompt = __applyNameMacros(narrationPrompt);
@@ -849,7 +867,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
         const wrapped = __wrapInstructionTag('narrationinstructions', filledPrompt);
 
         let narrationPromptA = rest.replace('<prompt>', () => wrapped);
-        
+
 
         // narrationPromptA=applyReplaceInPlace(narrationPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
         // NARRATION stage: sanitize returned content before summary stage
@@ -857,7 +875,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
         narrationResp = __stripTagBlocksFromText(narrationText || '', __STAGE_INSTRUCTION_TAGS).trim();
         appendBlockToAssistant(assistantIndex, 'narration', narrationResp || '(no narration)', { triggerTableEdit: false });
     }
-    
+
     // SUMMARY (store only)
     if (longTermSummaryTpl) {
         // const ui = __getLastUserMessageIndex();
@@ -879,8 +897,8 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
         //     })
         // ].filter(Boolean).join('\n\n');
 
-        let summaryPrompt = [           
-        expand(longTermSummaryTpl, {
+        let summaryPrompt = [
+            expand(longTermSummaryTpl, {
                 user: globalNames.userName,
                 char: globalNames.charName,
                 narration: narrationResp,
@@ -888,7 +906,7 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
                 main: __stripTableEditBlocks(mainResp)
             })
         ].filter(Boolean).join('\n\n');
-        summaryPrompt = __applyNameMacros(summaryPrompt);        
+        summaryPrompt = __applyNameMacros(summaryPrompt);
         let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
         stmBase2 = __stripTagBlocksFromText(stmBase2, __NP_INSTRUCTION_TAGS).trim();
         const { rest, blocks, combined } = splitSpInstructions(stmBase2);
@@ -954,7 +972,7 @@ async function initTableDataWithRag(eventData) {
 
     let replacedMemory = memoryTemplate.replace(/{{tableData}}/g, tableData);
     replacedMemory = replacedMemory.replace(/{{long_term_memory}}/g, longTermSummary);
-    
+
     let replacedMainOnly = mainTableEditTemplate.replace(/{{tableData}}/g, tableData);
     replacedMainOnly = replacedMainOnly.replace(/{{long_term_memory}}/g, longTermSummary);
 
@@ -1224,7 +1242,7 @@ export function getTablePrompt(eventData, isPureData = false) {
     let piece = null;
     try {
         piece = BASE.getReferencePiece && BASE.getReferencePiece();
-    } catch (_) {}
+    } catch (_) { }
     if (!piece) {
         piece = _findFallbackSheetsPiece();
         if (!piece) {
@@ -1624,8 +1642,8 @@ async function onMessageReceived(chat_id) {
 async function onChatCompletionPromptReady(eventData) {
     try {
         // Ignore prompt-ready events produced by our own internal stage calls
-            if (__stm_isInternalStageCall()) return;
-        
+        if (__stm_isInternalStageCall()) return;
+
         if (eventData.dryRun === true ||
             USER.tableBaseSetting.isExtensionAble === false ||
             USER.tableBaseSetting.isAiReadTable === false ||
