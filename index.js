@@ -28,1603 +28,1606 @@ const VERSION = '3.2.0'
 let globalNames = { userName: '<USER>', charName: '<CHAR>' };
 // Extend multi-stage state (add pendingMultiStage)
 window.__stm_ms_state = {
-    inProgress: false,
-    controller: null,
-    // NEW: data prepared at prompt-ready, consumed after default LLM finishes
-    pendingMultiStage: null,
-    // NEW: prevent recursive prompt-ready injection for internal stage calls
-    internalCallDepth: 0,
+	inProgress: false,
+	controller: null,
+	// NEW: data prepared at prompt-ready, consumed after default LLM finishes
+	pendingMultiStage: null,
+	// NEW: prevent recursive prompt-ready injection for internal stage calls
+	internalCallDepth: 0,
 };
 
 window.stMemoryEnhancement = window.stMemoryEnhancement || {};
 window.stMemoryEnhancement.cancelMultiStage = function (reason = 'user_cancel') {
-    const st = window.__stm_ms_state;
-    if (st.inProgress && st.controller) {
-        try { st.controller.abort(); } catch { }
-        st.inProgress = false;
-        console.log('[MultiStage] Aborted multi-stage generation:', reason);
-    }
+	const st = window.__stm_ms_state;
+	if (st.inProgress && st.controller) {
+		try { st.controller.abort(); } catch { }
+		st.inProgress = false;
+		console.log('[MultiStage] Aborted multi-stage generation:', reason);
+	}
 };
 
 function __stm_isInternalStageCall() {
-    return Number(window.__stm_ms_state?.internalCallDepth || 0) > 0;
+	return Number(window.__stm_ms_state?.internalCallDepth || 0) > 0;
 }
 async function __stm_withInternalStageCall(run) {
-    const st = window.__stm_ms_state || (window.__stm_ms_state = {});
-    st.internalCallDepth = Number(st.internalCallDepth || 0) + 1;
-    try {
-        return await run();
-    } finally {
-        st.internalCallDepth = Math.max(0, Number(st.internalCallDepth || 1) - 1);
-    }
+	const st = window.__stm_ms_state || (window.__stm_ms_state = {});
+	st.internalCallDepth = Number(st.internalCallDepth || 0) + 1;
+	try {
+		return await run();
+	} finally {
+		st.internalCallDepth = Math.max(0, Number(st.internalCallDepth || 1) - 1);
+	}
 }
 // Add near other small helpers (above onMessageReceived)
 function __normalizeMessageIndex(arg) {
-    if (Number.isFinite(arg)) return arg;
-    if (arg && typeof arg === 'object') {
-        if (Number.isFinite(arg.id)) return arg.id;
-        if (Number.isFinite(arg.index)) return arg.index;
-        if (arg.message) {
-            try {
-                const chat = USER.getContext()?.chat || [];
-                const idx = chat.indexOf(arg.message);
-                if (idx >= 0) return idx;
-            } catch { }
-        }
-    }
-    return -1;
+	if (Number.isFinite(arg)) return arg;
+	if (arg && typeof arg === 'object') {
+		if (Number.isFinite(arg.id)) return arg.id;
+		if (Number.isFinite(arg.index)) return arg.index;
+		if (arg.message) {
+			try {
+				const chat = USER.getContext()?.chat || [];
+				const idx = chat.indexOf(arg.message);
+				if (idx >= 0) return idx;
+			} catch { }
+		}
+	}
+	return -1;
 }
 // Place near other helpers
 function __sanitizeDeepSeekOutput(raw, stage /* 'narration' | 'thinking' | 'main' */) {
-    if (typeof raw !== 'string') return { text: '', stripped: '' };
-    let stripped = '';
+	if (typeof raw !== 'string') return { text: '', stripped: '' };
+	let stripped = '';
 
-    // Collect and remove <think> blocks
-    raw = raw.replace(/<think>\s*([\s\S]*?)\s*<\/think>/gi, (_, inner) => {
-        stripped += (stripped ? '\n\n' : '') + inner.trim();
-        return stage === 'thinking' ? inner : '';
-    });
+	// Collect and remove <think> blocks
+	raw = raw.replace(/<think>\s*([\s\S]*?)\s*<\/think>/gi, (_, inner) => {
+		stripped += (stripped ? '\n\n' : '') + inner.trim();
+		return stage === 'thinking' ? inner : '';
+	});
 
-    // Collect and remove ```thinking / ```reasoning fenced blocks
-    raw = raw.replace(/```(?:thinking|reasoning)\s*([\s\S]*?)```/gi, (_, inner) => {
-        stripped += (stripped ? '\n\n' : '') + inner.trim();
-        return stage === 'thinking' ? inner : '';
-    });
+	// Collect and remove ```thinking / ```reasoning fenced blocks
+	raw = raw.replace(/```(?:thinking|reasoning)\s*([\s\S]*?)```/gi, (_, inner) => {
+		stripped += (stripped ? '\n\n' : '') + inner.trim();
+		return stage === 'thinking' ? inner : '';
+	});
 
-    // Heuristic: some models prepend "Reasoning:"/"Thoughts:" sections
-    raw = raw.replace(/^(?:\s*(Reasoning|Thoughts)\s*:\s*)[\s\S]*?(?=(?:\n+Answer\s*:|$))/i, (m) => {
-        stripped += (stripped ? '\n\n' : '') + m.trim();
-        return stage === 'thinking' ? '' : '';
-    });
+	// Heuristic: some models prepend "Reasoning:"/"Thoughts:" sections
+	raw = raw.replace(/^(?:\s*(Reasoning|Thoughts)\s*:\s*)[\s\S]*?(?=(?:\n+Answer\s*:|$))/i, (m) => {
+		stripped += (stripped ? '\n\n' : '') + m.trim();
+		return stage === 'thinking' ? '' : '';
+	});
 
-    // Clean redundant wrappers the model may add in thinking stage
-    if (stage === 'thinking') {
-        raw = raw.replace(/^\s*(Final Answer|Answer)\s*:\s*/i, '').trim();
-    }
+	// Clean redundant wrappers the model may add in thinking stage
+	if (stage === 'thinking') {
+		raw = raw.replace(/^\s*(Final Answer|Answer)\s*:\s*/i, '').trim();
+	}
 
-    return { text: raw.trim(), stripped: stripped.trim() };
+	return { text: raw.trim(), stripped: stripped.trim() };
 }
 // === NEW: Long-term summary branch store ==============================
 const LT_SUMMARY_STORE_KEY = 'long_term_summary_store_v1';
 // Helper: strip any <tableedit>...</tableedit> blocks (used by summary stage to avoid duplicate rows)
 function __stripTableEditBlocks(text) {
-    if (typeof text !== 'string') return text;
-    return text.replace(/<tableedit>[\s\S]*?<\/tableedit>/gi, '');
+	if (typeof text !== 'string') return text;
+	return text.replace(/<tableedit>[\s\S]*?<\/tableedit>/gi, '');
 }
 function __splitMessageTemplateForStages(template) {
-    const raw = String(template ?? '');
-    if (!raw.trim()) {
-        return { memoryTemplate: '', mainTableEditTemplate: '' };
-    }
-    // Backward-compatible splitter:
-    // everything from "# Memory Table Operations" to the end is treated as main-only instructions.
-    const marker = /(?:^|\n)\s*#\s*Memory\s*Table\s*Operations\s*:?\s*/i;
-    const match = marker.exec(raw);
-    if (!match || !Number.isFinite(match.index)) {
-        return { memoryTemplate: raw, mainTableEditTemplate: '' };
-    }
+	const raw = String(template ?? '');
+	if (!raw.trim()) {
+		return { memoryTemplate: '', mainTableEditTemplate: '' };
+	}
+	// Backward-compatible splitter:
+	// everything from "# Memory Table Operations" to the end is treated as main-only instructions.
+	const marker = /(?:^|\n)\s*#\s*Memory\s*Table\s*Operations\s*:?\s*/i;
+	const match = marker.exec(raw);
+	if (!match || !Number.isFinite(match.index)) {
+		return { memoryTemplate: raw, mainTableEditTemplate: '' };
+	}
 
-    const idx = match.index;
-    const memoryTemplate = raw.slice(0, idx).trim();
-    const mainTableEditTemplate = raw.slice(idx).trim();
-    return { memoryTemplate, mainTableEditTemplate };
+	const idx = match.index;
+	const memoryTemplate = raw.slice(0, idx).trim();
+	const mainTableEditTemplate = raw.slice(idx).trim();
+	return { memoryTemplate, mainTableEditTemplate };
 }
 function __getSummaryStore() {
-    const ctx = USER.getContext();
-    ctx.chatMetadata = ctx.chatMetadata || {};
-    if (!ctx.chatMetadata[LT_SUMMARY_STORE_KEY]) {
-        ctx.chatMetadata[LT_SUMMARY_STORE_KEY] = {
-            branches: {},         // branchId -> { summary: string, history: [{ts,narration,thinking,main,summary}] }
-            activeBranchId: null, // optional override
-        };
-    }
-    return ctx.chatMetadata[LT_SUMMARY_STORE_KEY];
+	const ctx = USER.getContext();
+	ctx.chatMetadata = ctx.chatMetadata || {};
+	if (!ctx.chatMetadata[LT_SUMMARY_STORE_KEY]) {
+		ctx.chatMetadata[LT_SUMMARY_STORE_KEY] = {
+			branches: {},         // branchId -> { summary: string, history: [{ts,narration,thinking,main,summary}] }
+			activeBranchId: null, // optional override
+		};
+	}
+	return ctx.chatMetadata[LT_SUMMARY_STORE_KEY];
 }
 
 function __getActiveBranchId() {
-    // Use reference piece uid or fallback to current chat piece uid
-    try {
-        const piece = (BASE.getReferencePiece && BASE.getReferencePiece()) ||
-            (USER.getChatPiece && USER.getChatPiece()?.piece);
-        return piece?.uid || 'default_branch';
-    } catch {
-        return 'default_branch';
-    }
+	// Use reference piece uid or fallback to current chat piece uid
+	try {
+		const piece = (BASE.getReferencePiece && BASE.getReferencePiece()) ||
+			(USER.getChatPiece && USER.getChatPiece()?.piece);
+		return piece?.uid || 'default_branch';
+	} catch {
+		return 'default_branch';
+	}
 }
 function __getLastUserMessageIndex() {
-    try {
-        const chat = USER.getContext()?.chat || [];
-        for (let i = chat.length - 1; i >= 0; i--) {
-            if (chat[i]?.is_user === true) return i;
-        }
-    } catch { }
-    return -1;
+	try {
+		const chat = USER.getContext()?.chat || [];
+		for (let i = chat.length - 1; i >= 0; i--) {
+			if (chat[i]?.is_user === true) return i;
+		}
+	} catch { }
+	return -1;
 }
 
 function __getBranchData(branchId) {
-    const store = __getSummaryStore();
-    store.branches[branchId] = store.branches[branchId] || { summary: '', history: [] };
-    return store.branches[branchId];
+	const store = __getSummaryStore();
+	store.branches[branchId] = store.branches[branchId] || { summary: '', history: [] };
+	return store.branches[branchId];
 }
 
 
 // --- PATCH: Branch-aware long term summary retrieval (avoid copying post-branch summary) ---
 
 /**
- * Locate the pivot (branch creation) message index:
- * Uses reference piece if available, else current chat piece.
- * Falls back to full chat end when not found.
- */
+	* Locate the pivot (branch creation) message index:
+	* Uses reference piece if available, else current chat piece.
+	* Falls back to full chat end when not found.
+	*/
 function __getBranchPivotIndex() {
-    try {
-        const chat = USER.getContext()?.chat || [];
-        const piece =
-            (BASE.getReferencePiece && BASE.getReferencePiece()) ||
-            (USER.getChatPiece && USER.getChatPiece()?.piece);
-        if (!piece || !piece.uid) return chat.length - 1;
-        const idx = chat.indexOf(piece);
-        return idx >= 0 ? idx : chat.length - 1;
-    } catch {
-        return (USER.getContext()?.chat || []).length - 1;
-    }
+	try {
+		const chat = USER.getContext()?.chat || [];
+		const piece =
+			(BASE.getReferencePiece && BASE.getReferencePiece()) ||
+			(USER.getChatPiece && USER.getChatPiece()?.piece);
+		if (!piece || !piece.uid) return chat.length - 1;
+		const idx = chat.indexOf(piece);
+		return idx >= 0 ? idx : chat.length - 1;
+	} catch {
+		return (USER.getContext()?.chat || []).length - 1;
+	}
 }
 
 /**
- * Scan backward from pivot index to find the nearest assistant/user message
- * carrying lt_summary in its extra field.
- * @param {number} pivotIdx
- * @returns {string}
- */
+	* Scan backward from pivot index to find the nearest assistant/user message
+	* carrying lt_summary in its extra field.
+	* @param {number} pivotIdx
+	* @returns {string}
+	*/
 function __computeSummaryUpToIndex(pivotIdx) {
-    try {
-        const chat = USER.getContext()?.chat || [];
-        const end = Math.min(pivotIdx, chat.length - 1);
-        for (let i = end; i >= 0; i--) {
-            const m = chat[i];
-            const s = m?.extra?.lt_summary;
-            if (typeof s === 'string' && s.trim()) return s.trim();
-        }
-    } catch { }
-    return '';
+	try {
+		const chat = USER.getContext()?.chat || [];
+		const end = Math.min(pivotIdx, chat.length - 1);
+		for (let i = end; i >= 0; i--) {
+			const m = chat[i];
+			const s = m?.extra?.lt_summary;
+			if (typeof s === 'string' && s.trim()) return s.trim();
+		}
+	} catch { }
+	return '';
 }
 
 /**
- * Recompute latest summary limited to branch pivot (used after deletions or branch switch).
- * If pivotOverride provided, restrict scan to that index; else derive pivot.
- */
+	* Recompute latest summary limited to branch pivot (used after deletions or branch switch).
+	* If pivotOverride provided, restrict scan to that index; else derive pivot.
+	*/
 function __recomputeLatestSummaryFromChat(pivotOverride) {
-    try {
-        const branchId = __getActiveBranchId();
-        const data = __getBranchData(branchId);
-        const pivotIdx = Number.isFinite(pivotOverride) ? pivotOverride : __getBranchPivotIndex();
-        const fresh = __computeSummaryUpToIndex(pivotIdx);
-        data.summary = fresh;
-        try { USER.getContext().saveChat?.(); } catch { }
-    } catch (e) {
-        console.warn('[LongTermSummary] recompute (branch-aware) failed:', e);
-    }
+	try {
+		const branchId = __getActiveBranchId();
+		const data = __getBranchData(branchId);
+		const pivotIdx = Number.isFinite(pivotOverride) ? pivotOverride : __getBranchPivotIndex();
+		const fresh = __computeSummaryUpToIndex(pivotIdx);
+		data.summary = fresh;
+		try { USER.getContext().saveChat?.(); } catch { }
+	} catch (e) {
+		console.warn('[LongTermSummary] recompute (branch-aware) failed:', e);
+	}
 }
 
 /**
- * Branch-aware getter:
- * Instead of always returning the last summary in the entire chat,
- * restrict lookup to the branch pivot index to avoid copying summaries
- * that were generated after the branching point.
- */
+	* Branch-aware getter:
+	* Instead of always returning the last summary in the entire chat,
+	* restrict lookup to the branch pivot index to avoid copying summaries
+	* that were generated after the branching point.
+	*/
 function getLongTermSummary() {
-    try {
-        const branchId = __getActiveBranchId();
-        const data = __getBranchData(branchId);
+	try {
+		const branchId = __getActiveBranchId();
+		const data = __getBranchData(branchId);
 
-        // If we already have a stored summary that originated at/within this branch's pivot,
-        // validate it quickly; if not, recompute within pivot range.
-        const pivotIdx = __getBranchPivotIndex();
-        const validated = __computeSummaryUpToIndex(pivotIdx);
+		// If we already have a stored summary that originated at/within this branch's pivot,
+		// validate it quickly; if not, recompute within pivot range.
+		const pivotIdx = __getBranchPivotIndex();
+		const validated = __computeSummaryUpToIndex(pivotIdx);
 
-        if (validated && validated === data.summary) {
-            return data.summary; // Stored matches latest within branch scope
-        }
+		if (validated && validated === data.summary) {
+			return data.summary; // Stored matches latest within branch scope
+		}
 
-        if (validated && validated !== data.summary) {
-            // Update branch store to keep it consistent with pivot-bounded reality
-            data.summary = validated;
-            try { USER.getContext().saveChat?.(); } catch { }
-            return validated;
-        }
+		if (validated && validated !== data.summary) {
+			// Update branch store to keep it consistent with pivot-bounded reality
+			data.summary = validated;
+			try { USER.getContext().saveChat?.(); } catch { }
+			return validated;
+		}
 
-        // No embedded summary found up to pivot; fall back to stored (may be empty) or ''
-        return data.summary || '';
-    } catch {
-        return '';
-    }
+		// No embedded summary found up to pivot; fall back to stored (may be empty) or ''
+		return data.summary || '';
+	} catch {
+		return '';
+	}
 }
 
 function updateLongTermSummary({ narration, thinking, main, summary, userMessage, assistantIndex }) {
-    const branchId = __getActiveBranchId();
-    const data = __getBranchData(branchId);
-    const latest = (typeof summary === 'string') ? summary : '';
+	const branchId = __getActiveBranchId();
+	const data = __getBranchData(branchId);
+	const latest = (typeof summary === 'string') ? summary : '';
 
-    // Persist "current latest"
-    data.summary = latest;
+	// Persist "current latest"
+	data.summary = latest;
 
-    // Append full record to history
-    data.history.push({
-        ts: Date.now(),
-        userMessage: (typeof userMessage === 'string') ? userMessage : '',
-        narration: narration || '',
-        thinking: thinking || '',
-        main: main || '',
-        summary: latest,
-    });
+	// Append full record to history
+	data.history.push({
+		ts: Date.now(),
+		userMessage: (typeof userMessage === 'string') ? userMessage : '',
+		narration: narration || '',
+		thinking: thinking || '',
+		main: main || '',
+		summary: latest,
+	});
 
-    // Also store alongside the messages to survive deletions
-    try {
-        const ctx = USER.getContext();
-        const chat = ctx?.chat || [];
+	// Also store alongside the messages to survive deletions
+	try {
+		const ctx = USER.getContext();
+		const chat = ctx?.chat || [];
 
-        // Attach to last user message
-        const userIdx = __getLastUserMessageIndex();
-        if (userIdx !== -1 && chat[userIdx]) {
-            chat[userIdx].extra = chat[userIdx].extra || {};
-            chat[userIdx].extra.lt_summary = latest;
-            chat[userIdx].extra.lt_summary_ts = Date.now();
-        }
+		// Attach to last user message
+		const userIdx = __getLastUserMessageIndex();
+		if (userIdx !== -1 && chat[userIdx]) {
+			chat[userIdx].extra = chat[userIdx].extra || {};
+			chat[userIdx].extra.lt_summary = latest;
+			chat[userIdx].extra.lt_summary_ts = Date.now();
+		}
 
-        // Attach to the assistant message we just created (if provided)
-        if (Number.isFinite(assistantIndex) && chat[assistantIndex]) {
-            chat[assistantIndex].extra = chat[assistantIndex].extra || {};
-            chat[assistantIndex].extra.lt_summary = latest;
-            chat[assistantIndex].extra.lt_summary_ts = Date.now();
-        }
-    } catch (e) {
-        console.warn('[LongTermSummary] attach to messages failed:', e);
-    }
+		// Attach to the assistant message we just created (if provided)
+		if (Number.isFinite(assistantIndex) && chat[assistantIndex]) {
+			chat[assistantIndex].extra = chat[assistantIndex].extra || {};
+			chat[assistantIndex].extra.lt_summary = latest;
+			chat[assistantIndex].extra.lt_summary_ts = Date.now();
+		}
+	} catch (e) {
+		console.warn('[LongTermSummary] attach to messages failed:', e);
+	}
 
-    try { USER.getContext().saveChat?.(); } catch { }
+	try { USER.getContext().saveChat?.(); } catch { }
 }
 // Try to render a single message (SillyTavern internal compatibility)
 function __renderMessageByIndex(idx) {
-    // Newer builds expose renderMessage / renderSingleMessage
-    if (typeof window.renderMessage === 'function') {
-        try { window.renderMessage(idx); return true; } catch { }
-    }
-    if (typeof window.renderSingleMessage === 'function') {
-        try { window.renderSingleMessage(idx); return true; } catch { }
-    }
-    // Fallback: full chat refresh
-    try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); return true; } catch { }
-    return false;
+	// Newer builds expose renderMessage / renderSingleMessage
+	if (typeof window.renderMessage === 'function') {
+		try { window.renderMessage(idx); return true; } catch { }
+	}
+	if (typeof window.renderSingleMessage === 'function') {
+		try { window.renderSingleMessage(idx); return true; } catch { }
+	}
+	// Fallback: full chat refresh
+	try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); return true; } catch { }
+	return false;
 }
 function appendBlockToAssistant(msgIndex, blockLabel, content, opts = {}) {
-    const ctx = USER.getContext();
-    const { eventSource, event_types, messageFormatting } = ctx;
-    const S = USER.tableBaseSetting || {};
-    let cleanedContent = (typeof content === 'string') ? content : String(content ?? '');
-    if (blockLabel !== 'main') {
-        cleanedContent = cleanedContent.replace(/```/gi, '');
-    }
-    const msg = ctx.chat[msgIndex];
-    if (!msg) return;
+	const ctx = USER.getContext();
+	const { eventSource, event_types, messageFormatting } = ctx;
+	const S = USER.tableBaseSetting || {};
+	let cleanedContent = (typeof content === 'string') ? content : String(content ?? '');
+	// if (blockLabel !== 'main') {
+	//     cleanedContent = cleanedContent.replace(/```/gi, '');
+	// }
+	const msg = ctx.chat[msgIndex];
+	if (!msg) return;
 
-    // Build block
-    const block = (blockLabel === 'main')
-        ? `<${blockLabel}>\n\n${cleanedContent}\n\n</${blockLabel}>`
-        : `<${blockLabel}>\n\`\`\`\n${cleanedContent}\n\`\`\`\n</${blockLabel}>`;
+	// Build block
+	// const block = (blockLabel === 'main')
+	//     ? `<${blockLabel}>\n\n${cleanedContent}\n\n</${blockLabel}>`
+	//     : `<${blockLabel}>\n\`\`\`\n${cleanedContent}\n\`\`\`\n</${blockLabel}>`;
 
-    // Append
-    const prev = msg.mes || '';
-    const updated = prev ? (prev + '\n\n' + block) : block;
-    msg.mes = updated;
-    msg.swipes = Array.isArray(msg.swipes) ? msg.swipes : [''];
-    msg.swipe_id = typeof msg.swipe_id === 'number' ? msg.swipe_id : 0;
-    msg.swipes[msg.swipe_id] = updated;
+	const block = `<${blockLabel}>\n\n${cleanedContent}\n\n</${blockLabel}>`;
 
-    // Keep display_text in sync for builds that use it for rendering
-    msg.extra = msg.extra || {};
-    msg.extra.display_text = msg.mes;
+	// Append
+	const prev = msg.mes || '';
+	const updated = prev ? (prev + '\n\n' + block) : block;
+	msg.mes = updated;
+	msg.swipes = Array.isArray(msg.swipes) ? msg.swipes : [''];
+	msg.swipe_id = typeof msg.swipe_id === 'number' ? msg.swipe_id : 0;
+	msg.swipes[msg.swipe_id] = updated;
 
-    // Optional: re‑vectorize for RAG
-    if (S.enable_rag && window.ST_RAG?.purgeMessageEmbeddings && window.ST_RAG?.vectorizeMessageByIndex) {
-        try {
-            window.ST_RAG.purgeMessageEmbeddings(msgIndex);
-            window.ST_RAG.vectorizeMessageByIndex(msgIndex);
-        } catch (e) {
-            console.warn('[MultiStage] RAG update failed:', e);
-        }
-    }
+	// Keep display_text in sync for builds that use it for rendering
+	msg.extra = msg.extra || {};
+	msg.extra.display_text = msg.mes;
 
-    // Table edit trigger
-    if (opts.triggerTableEdit === true && S.isAiWriteTable && /<tableedit>/.test(updated)) {
-        try { handleEditStrInMessage(msg, msgIndex, true); } catch (e) { console.warn('[MultiStage] table edit parse failed:', e); }
-    }
+	// Optional: re‑vectorize for RAG
+	if (S.enable_rag && window.ST_RAG?.purgeMessageEmbeddings && window.ST_RAG?.vectorizeMessageByIndex) {
+		try {
+			window.ST_RAG.purgeMessageEmbeddings(msgIndex);
+			window.ST_RAG.vectorizeMessageByIndex(msgIndex);
+		} catch (e) {
+			console.warn('[MultiStage] RAG update failed:', e);
+		}
+	}
 
-    // Formatting pass (keeps sanitizer consistent)
-    if (typeof messageFormatting === 'function') {
-        try {
-            msg.formatted_mes = messageFormatting(
-                msg.mes,
-                msg.name,
-                !!msg.is_system,
-                !!msg.is_user,
-                msgIndex,
-                {},
-                false
-            );
-        } catch (e) {
-            console.warn('[MultiStage] messageFormatting failed:', e);
-        }
-    }
+	// Table edit trigger
+	if (opts.triggerTableEdit === true && S.isAiWriteTable && /<tableedit>/.test(updated)) {
+		try { handleEditStrInMessage(msg, msgIndex, true); } catch (e) { console.warn('[MultiStage] table edit parse failed:', e); }
+	}
 
-    // Best-effort streaming-like event (safe-wrapped)
-    try {
-        if (event_types?.STREAM_TOKEN_RECEIVED) {
-            eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, {
-                id: msgIndex,
-                text: block,              // delta-ish content
-                state: { reasoning: null, image: null },
-            });
-        }
-    } catch (e) {
-        // ignore
-    }
+	// Formatting pass (keeps sanitizer consistent)
+	if (typeof messageFormatting === 'function') {
+		try {
+			msg.formatted_mes = messageFormatting(
+				msg.mes,
+				msg.name,
+				!!msg.is_system,
+				!!msg.is_user,
+				msgIndex,
+				{},
+				false
+			);
+		} catch (e) {
+			console.warn('[MultiStage] messageFormatting failed:', e);
+		}
+	}
 
-    // Emit update events (both index and payload variants to satisfy different builds)
-    try { eventSource.emit(event_types.MESSAGE_UPDATED, msgIndex); } catch { }
-    try { eventSource.emit(event_types.MESSAGE_UPDATED, { id: msgIndex, message: msg }); } catch { }
-    try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, msgIndex); } catch { }
-    try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, { id: msgIndex, message: msg }); } catch { }
+	// Best-effort streaming-like event (safe-wrapped)
+	try {
+		if (event_types?.STREAM_TOKEN_RECEIVED) {
+			eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, {
+				id: msgIndex,
+				text: block,              // delta-ish content
+				state: { reasoning: null, image: null },
+			});
+		}
+	} catch (e) {
+		// ignore
+	}
 
-    // Hard refresh fallback if events aren’t enough
-    const rendered = __renderMessageByIndex(msgIndex);
-    if (!rendered) {
-        try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); } catch { }
-    }
+	// Emit update events (both index and payload variants to satisfy different builds)
+	try { eventSource.emit(event_types.MESSAGE_UPDATED, msgIndex); } catch { }
+	try { eventSource.emit(event_types.MESSAGE_UPDATED, { id: msgIndex, message: msg }); } catch { }
+	try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, msgIndex); } catch { }
+	try { eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, { id: msgIndex, message: msg }); } catch { }
 
-    updateSystemMessageTableStatus();
+	// Hard refresh fallback if events aren’t enough
+	const rendered = __renderMessageByIndex(msgIndex);
+	if (!rendered) {
+		try { APP?.eventSource?.emit?.(APP.event_types.CHAT_CHANGED); } catch { }
+	}
+
+	updateSystemMessageTableStatus();
 }
 
 
 function __toGlobalRegex(regexOrText) {
-    if (regexOrText instanceof RegExp) {
-        const flags = regexOrText.flags.includes('g')
-            ? regexOrText.flags
-            : `${regexOrText.flags}g`;
-        return new RegExp(regexOrText.source, flags);
-    }
-    return new RegExp(__escapeRegex(String(regexOrText)), 'g');
+	if (regexOrText instanceof RegExp) {
+		const flags = regexOrText.flags.includes('g')
+			? regexOrText.flags
+			: `${regexOrText.flags}g`;
+		return new RegExp(regexOrText.source, flags);
+	}
+	return new RegExp(__escapeRegex(String(regexOrText)), 'g');
 }
 
 function __expandTemplateMacros(tpl, ctx = {}) {
-    const map = {
-        narration: ctx.narration ?? '',
-        thinking: ctx.thinking ?? '',
-        main: ctx.main ?? '',
-        previous_summary: ctx.previous_summary ?? '',
-        summary: ctx.summary ?? '',
-        user: ctx.user ?? '',
-        char: ctx.char ?? '',
-        character: ctx.character ?? ''
-    };
+	const map = {
+		narration: ctx.narration ?? '',
+		thinking: ctx.thinking ?? '',
+		main: ctx.main ?? '',
+		previous_summary: ctx.previous_summary ?? '',
+		summary: ctx.summary ?? '',
+		user: ctx.user ?? '',
+		char: ctx.char ?? '',
+		character: ctx.character ?? ''
+	};
 
-    return String(tpl ?? '').replace(/{{\s*([a-z_]+)\s*}}/gi, (match, key) => {
-        const k = String(key).toLowerCase();
-        return Object.prototype.hasOwnProperty.call(map, k) ? String(map[k]) : '';
-    });
+	return String(tpl ?? '').replace(/{{\s*([a-z_]+)\s*}}/gi, (match, key) => {
+		const k = String(key).toLowerCase();
+		return Object.prototype.hasOwnProperty.call(map, k) ? String(map[k]) : '';
+	});
 }
 function __replaceInText(text, regexOrText, replacement = '') {
-    if (typeof text !== 'string' || !text) return text;
+	if (typeof text !== 'string' || !text) return text;
 
-    let rx;
-    try {
-        rx = __toGlobalRegex(regexOrText);
-    } catch {
-        return text;
-    }
+	let rx;
+	try {
+		rx = __toGlobalRegex(regexOrText);
+	} catch {
+		return text;
+	}
 
-    const replacer = typeof replacement === 'function'
-        ? replacement
-        : String(replacement ?? '');
+	const replacer = typeof replacement === 'function'
+		? replacement
+		: String(replacement ?? '');
 
-    return text.replace(rx, replacer);
+	return text.replace(rx, replacer);
 }
 
 const applyReplaceInPlace = (target, regexOrText, replacement = '') => {
-    if (!target) return target;
+	if (!target) return target;
 
-    if (typeof target === 'string') {
-        return __replaceInText(target, regexOrText, replacement);
-    }
+	if (typeof target === 'string') {
+		return __replaceInText(target, regexOrText, replacement);
+	}
 
-    if (Array.isArray(target)) {
-        target.forEach(m => {
-            if (!m) return;
-            if (typeof m.content === 'string') {
-                m.content = __replaceInText(m.content, regexOrText, replacement);
-            }
-            if (typeof m.mes === 'string') {
-                m.mes = __replaceInText(m.mes, regexOrText, replacement);
-            }
-        });
-        return target;
-    }
+	if (Array.isArray(target)) {
+		target.forEach(m => {
+			if (!m) return;
+			if (typeof m.content === 'string') {
+				m.content = __replaceInText(m.content, regexOrText, replacement);
+			}
+			if (typeof m.mes === 'string') {
+				m.mes = __replaceInText(m.mes, regexOrText, replacement);
+			}
+		});
+		return target;
+	}
 
-    if (typeof target === 'object') {
-        if (typeof target.content === 'string') {
-            target.content = __replaceInText(target.content, regexOrText, replacement);
-        }
-        if (typeof target.mes === 'string') {
-            target.mes = __replaceInText(target.mes, regexOrText, replacement);
-        }
-        return target;
-    }
+	if (typeof target === 'object') {
+		if (typeof target.content === 'string') {
+			target.content = __replaceInText(target.content, regexOrText, replacement);
+		}
+		if (typeof target.mes === 'string') {
+			target.mes = __replaceInText(target.mes, regexOrText, replacement);
+		}
+		return target;
+	}
 
-    return target;
+	return target;
 };
 
 function extractInstructionsFromChat(eventData) {
-    const mpRe = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
-    const tpRe = /<tpinstructions\b[^>]*>([\s\S]*?)<\/tpinstructions>/gi;
-    const npRe = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
-    const spRe = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
-    const mpBlocks = [];
-    const tpBlocks = [];
-    const npBlocks = [];
-    const spBlocks = [];
+	const mpRe = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
+	const tpRe = /<tpinstructions\b[^>]*>([\s\S]*?)<\/tpinstructions>/gi;
+	const npRe = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
+	const spRe = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
+	const mpBlocks = [];
+	const tpBlocks = [];
+	const npBlocks = [];
+	const spBlocks = [];
 
-    for (let i = 0; i < eventData.chat.length; i++) {
-        const msg = eventData.chat[i];
-        if (typeof msg?.content !== 'string') continue;
+	for (let i = 0; i < eventData.chat.length; i++) {
+		const msg = eventData.chat[i];
+		if (typeof msg?.content !== 'string') continue;
 
-        // cut mp blocks out of this message, collect inner text
-        msg.content = msg.content.replace(mpRe, (_, inner) => {
-            mpBlocks.push(inner);
-            return '';
-        });
+		// cut mp blocks out of this message, collect inner text
+		msg.content = msg.content.replace(mpRe, (_, inner) => {
+			mpBlocks.push(inner);
+			return '';
+		});
 
-        // cut tp blocks out of this message, collect inner text
-        msg.content = msg.content.replace(tpRe, (_, inner) => {
-            tpBlocks.push(inner);
-            return '';
-        });
-        // cut np blocks out of this message, collect inner text
-        msg.content = msg.content.replace(npRe, (_, inner) => {
-            npBlocks.push(inner);
-            return '';
-        });
+		// cut tp blocks out of this message, collect inner text
+		msg.content = msg.content.replace(tpRe, (_, inner) => {
+			tpBlocks.push(inner);
+			return '';
+		});
+		// cut np blocks out of this message, collect inner text
+		msg.content = msg.content.replace(npRe, (_, inner) => {
+			npBlocks.push(inner);
+			return '';
+		});
 
-        // cut sp blocks out of this message, collect inner text
-        msg.content = msg.content.replace(spRe, (_, inner) => {
-            spBlocks.push(inner);
-            return '';
-        });
-    }
+		// cut sp blocks out of this message, collect inner text
+		msg.content = msg.content.replace(spRe, (_, inner) => {
+			spBlocks.push(inner);
+			return '';
+		});
+	}
 
-    return {
-        mp: mpBlocks.join('\n\n'),   // combined <mpinstructions> blocks
-        tp: tpBlocks.join('\n\n'),   // combined <tpinstructions> blocks
-        np: npBlocks.join('\n\n'),   // combined <npinstructions> blocks
-        sp: spBlocks.join('\n\n'),   // combined <spinstructions> blocks
-        mpBlocks,                    // individual blocks, if you need them
-        tpBlocks,
-        npBlocks,
-        spBlocks,
-    };
+	return {
+		mp: mpBlocks.join('\n\n'),   // combined <mpinstructions> blocks
+		tp: tpBlocks.join('\n\n'),   // combined <tpinstructions> blocks
+		np: npBlocks.join('\n\n'),   // combined <npinstructions> blocks
+		sp: spBlocks.join('\n\n'),   // combined <spinstructions> blocks
+		mpBlocks,                    // individual blocks, if you need them
+		tpBlocks,
+		npBlocks,
+		spBlocks,
+	};
 }
 
 
 
 // NEW: Inject only thinking content into the prompt we send to the LLM (no cancellation)
 function __applyThinkingInjection(eventData) {
-    try {
-        const S = USER.tableBaseSetting || {};
-        let deepCount = S.deep;
-        const enableThinking = S.enable_thinking_stage !== false;
-        const thinkingTpl = enableThinking ? (S.thinking_template || '').trim() : '';
-        if (!enableThinking || !thinkingTpl) return;
+	try {
+		const S = USER.tableBaseSetting || {};
+		let deepCount = S.deep;
+		const enableThinking = S.enable_thinking_stage !== false;
+		const thinkingTpl = enableThinking ? (S.thinking_template || '').trim() : '';
+		if (!enableThinking || !thinkingTpl) return;
 
-        const thinkingContent = initThinkingData(eventData);
-        if (!thinkingContent || !thinkingContent.trim()) return;
+		const thinkingContent = initThinkingData(eventData);
+		if (!thinkingContent || !thinkingContent.trim()) return;
 
-        let lastUserIdx = -1;
-        for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
-        }
-        let { mp, tp, np, sp } = extractInstructionsFromChat(eventData);
+		let lastUserIdx = -1;
+		for (let i = eventData.chat.length - 1; i >= 0; i--) {
+			if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
+		}
+		let { mp, tp, np, sp } = extractInstructionsFromChat(eventData);
 
-        const wrapped = __wrapInstructionTag('thinkinginstructions', thinkingContent.trim()).replace('<anchor>', tp);
-        if (lastUserIdx !== -1) {
-            eventData.chat.forEach(m => {
-                if (typeof m.content === 'string') m.content = m.content.replace('<prompt>', wrapped)
-            });
-        } else {
-            const role = getMesRole() || 'system';
-            eventData.chat.push({ role, content: wrapped });
-        }
-    } catch (e) {
-        console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
-    }
+		const wrapped = __wrapInstructionTag('thinkinginstructions', thinkingContent.trim()).replace('<anchor>', tp);
+		if (lastUserIdx !== -1) {
+			eventData.chat.forEach(m => {
+				if (typeof m.content === 'string') m.content = m.content.replace('<prompt>', wrapped)
+			});
+		} else {
+			const role = getMesRole() || 'system';
+			eventData.chat.push({ role, content: wrapped });
+		}
+	} catch (e) {
+		console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
+	}
 }
 
 function __applyMemoryInjection(eventData, promptContent) {
-    try {
-        const S = USER.tableBaseSetting || {};
-        let deepCount = S.deep;
-        let deepCount2 = S.deep;
-        let lastUserIdx = -1;
-        for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
-        }
-        let lastAIdx = -1;
-        for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'assistant') { lastAIdx = i; deepCount2--; if (deepCount2 <= 0) break; }
-        }
-        const wrapped = `<memory>\n${promptContent}\n</memory>`;
+	try {
+		const S = USER.tableBaseSetting || {};
+		let deepCount = S.deep;
+		let deepCount2 = S.deep;
+		let lastUserIdx = -1;
+		for (let i = eventData.chat.length - 1; i >= 0; i--) {
+			if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
+		}
+		let lastAIdx = -1;
+		for (let i = eventData.chat.length - 1; i >= 0; i--) {
+			if (eventData.chat[i]?.role === 'assistant') { lastAIdx = i; deepCount2--; if (deepCount2 <= 0) break; }
+		}
+		const wrapped = `<memory>\n${promptContent}\n</memory>`;
 
-        if (lastAIdx !== -1) {
-            const prev = eventData.chat[lastAIdx].content || '';
-            eventData.chat[lastAIdx].content = `${wrapped}\n\n<summary_sep>\n\n${prev}`;
-        } else {
-            const role = getMesRole() || 'system';
-            eventData.chat.push({ role, content: wrapped });
-        }
-        if (lastUserIdx !== -1) {
-            const prev = eventData.chat[lastUserIdx].content || '';
-            eventData.chat[lastUserIdx].content = `${prev}\n\n<prompt>`;
-        }
-    } catch (e) {
-        console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
-    }
+		if (lastAIdx !== -1) {
+			const prev = eventData.chat[lastAIdx].content || '';
+			eventData.chat[lastAIdx].content = `${wrapped}\n\n<summary_sep>\n\n${prev}`;
+		} else {
+			const role = getMesRole() || 'system';
+			eventData.chat.push({ role, content: wrapped });
+		}
+		if (lastUserIdx !== -1) {
+			const prev = eventData.chat[lastUserIdx].content || '';
+			eventData.chat[lastUserIdx].content = `${prev}\n\n<prompt>`;
+		}
+	} catch (e) {
+		console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
+	}
 }
 const __STAGE_INSTRUCTION_TAGS = Object.freeze([
-    'thinkinginstructions',
-    'maininstructions',
-    'narrationinstructions',
-    'summaryinstructions',
+	'thinkinginstructions',
+	'maininstructions',
+	'narrationinstructions',
+	'summaryinstructions',
 ]);
 
 const __TP_INSTRUCTION_TAGS = Object.freeze([
-    'tpinstructions'
+	'tpinstructions'
 ]);
 
 const __MP_INSTRUCTION_TAGS = Object.freeze([
-    'mpinstructions'
+	'mpinstructions'
 ]);
 
 const __NP_INSTRUCTION_TAGS = Object.freeze([
-    'npinstructions'
+	'npinstructions'
 ]);
 
 const __SP_INSTRUCTION_TAGS = Object.freeze([
-    'spinstructions'
+	'spinstructions'
 ]);
 
 function __escapeRegex(text) {
-    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function __stripTagBlocksFromText(text, tags) {
-    if (typeof text !== 'string' || !text) return text;
+	if (typeof text !== 'string' || !text) return text;
 
-    const list = (Array.isArray(tags) ? tags : [tags])
-        .map(t => String(t || '').trim().toLowerCase())
-        .filter(Boolean);
+	const list = (Array.isArray(tags) ? tags : [tags])
+		.map(t => String(t || '').trim().toLowerCase())
+		.filter(Boolean);
 
-    if (!list.length) return text;
+	if (!list.length) return text;
 
-    let out = text;
+	let out = text;
 
-    // Regex pass
-    const escapeRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    for (let pass = 0; pass < 20; pass++) {
-        let changed = false;
-        for (const tag of list) {
-            const t = escapeRegex(tag);
-            const rx = new RegExp(
-                `<\\s*${t}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${t}\\s*>|&lt;\\s*${t}\\b[^&]*&gt;[\\s\\S]*?&lt;\\s*\\/\\s*${t}\\s*&gt;`,
-                'gi'
-            );
-            const next = out.replace(rx, '');
-            if (next !== out) {
-                out = next;
-                changed = true;
-            }
-        }
-        if (!changed) break;
-    }
+	// Regex pass
+	const escapeRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	for (let pass = 0; pass < 20; pass++) {
+		let changed = false;
+		for (const tag of list) {
+			const t = escapeRegex(tag);
+			const rx = new RegExp(
+				`<\\s*${t}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${t}\\s*>|&lt;\\s*${t}\\b[^&]*&gt;[\\s\\S]*?&lt;\\s*\\/\\s*${t}\\s*&gt;`,
+				'gi'
+			);
+			const next = out.replace(rx, '');
+			if (next !== out) {
+				out = next;
+				changed = true;
+			}
+		}
+		if (!changed) break;
+	}
 
-    // Orphan tag cleanup
-    out = out.replace(
-        /<\/?\s*(thinkinginstructions|maininstructions|narrationinstructions|summaryinstructions)\b[^>]*>/gi,
-        ''
-    );
+	// Orphan tag cleanup
+	out = out.replace(
+		/<\/?\s*(thinkinginstructions|maininstructions|narrationinstructions|summaryinstructions)\b[^>]*>/gi,
+		''
+	);
 
-    return out;
+	return out;
 }
 
 function __wrapInstructionTag(tagName, content) {
-    const tag = String(tagName || '').trim();
-    const bodyRaw = String(content ?? '');
-    const body = __stripTagBlocksFromText(bodyRaw, tagName).trim();
-    return `<${tag}>\n${body}\n</${tag}>`;
+	const tag = String(tagName || '').trim();
+	const bodyRaw = String(content ?? '');
+	const body = __stripTagBlocksFromText(bodyRaw, tagName).trim();
+	return `<${tag}>\n${body}\n</${tag}>`;
 }
 
 // Strict prompt copy: only role + string content, no shared references
 function __promptCopy(chat) {
-    if (!Array.isArray(chat)) return [];
-    return chat.map(m => {
-        const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
-        let raw = '';
-        if (typeof m?.content === 'string') raw = m.content;
-        else if (typeof m?.mes === 'string') raw = m.mes;
-        // Force a new string instance
-        raw = (raw != null ? ('' + raw) : '');
-        return { role, content: raw };
-    });
+	if (!Array.isArray(chat)) return [];
+	return chat.map(m => {
+		const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
+		let raw = '';
+		if (typeof m?.content === 'string') raw = m.content;
+		else if (typeof m?.mes === 'string') raw = m.mes;
+		// Force a new string instance
+		raw = (raw != null ? ('' + raw) : '');
+		return { role, content: raw };
+	});
 }
 
 function flattenChat(chat) {
-    if (!Array.isArray(chat)) return chat;
-    let buffChat = chat.map(m => {
-        const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
-        let raw = '';
-        if (typeof m?.content === 'string') raw = m.content;
-        else if (typeof m?.mes === 'string') raw = m.mes;
-        // Force a new string instance
-        raw = (raw != null ? ('' + raw) : '');
-        return { role, content: raw };
-    });
-    let flattened = buffChat
-        .map(m => {
-            const content = typeof m?.content === 'string' ? m.content : '';
-            return `\n${content}`;
-        })
-        .join('\n\n');
-    return flattened;
+	if (!Array.isArray(chat)) return chat;
+	let buffChat = chat.map(m => {
+		const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
+		let raw = '';
+		if (typeof m?.content === 'string') raw = m.content;
+		else if (typeof m?.mes === 'string') raw = m.mes;
+		// Force a new string instance
+		raw = (raw != null ? ('' + raw) : '');
+		return { role, content: raw };
+	});
+	let flattened = buffChat
+		.map(m => {
+			const content = typeof m?.content === 'string' ? m.content : '';
+			return `\n${content}`;
+		})
+		.join('\n\n');
+	return flattened;
 }
 
 function splitMpInstructions(text) {
-    const re = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
-    const blocks = [];
-    const rest = text.replace(re, (_, inner) => {
-        blocks.push(inner);
-        return '';
-    });
-    return { rest, blocks, combined: blocks.join('\n\n') };
+	const re = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
+	const blocks = [];
+	const rest = text.replace(re, (_, inner) => {
+		blocks.push(inner);
+		return '';
+	});
+	return { rest, blocks, combined: blocks.join('\n\n') };
 }
 function splitNpInstructions(text) {
-    const re = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
-    const blocks = [];
-    const rest = text.replace(re, (_, inner) => {
-        blocks.push(inner);
-        return '';
-    });
-    return { rest, blocks, combined: blocks.join('\n\n') };
+	const re = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
+	const blocks = [];
+	const rest = text.replace(re, (_, inner) => {
+		blocks.push(inner);
+		return '';
+	});
+	return { rest, blocks, combined: blocks.join('\n\n') };
 }
 // Drop everything up to and including the <summary_sep> marker, keeping only what is below it.
 // The <memory> block is injected above that marker, so the summary stage can skip it.
 // If the marker is absent, the text is returned unchanged.
 function __cutBeforeSummarySep(text) {
-    if (typeof text !== 'string' || !text) return text;
-    const m = /<summary_sep\s*>/i.exec(text);
-    if (!m) return text;
-    return text.slice(m.index + m[0].length).replace(/^\s+/, '');
+	if (typeof text !== 'string' || !text) return text;
+	const m = /<summary_sep\s*>/i.exec(text);
+	if (!m) return text;
+	return text.slice(m.index + m[0].length).replace(/^\s+/, '');
 }
 function splitSpInstructions(text) {
-    const re = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
-    const blocks = [];
-    const rest = text.replace(re, (_, inner) => {
-        blocks.push(inner);
-        return '';
-    });
-    return { rest, blocks, combined: blocks.join('\n\n') };
+	const re = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
+	const blocks = [];
+	const rest = text.replace(re, (_, inner) => {
+		blocks.push(inner);
+		return '';
+	});
+	return { rest, blocks, combined: blocks.join('\n\n') };
 }
 // NEW: Post-default multi-stage runner that updates ONLY the last assistant message
 async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex) {
-    const S = USER.tableBaseSetting || {};
-    const enableNarration = S.enable_narration_stage !== false;
-    const enableMain = S.enable_main_stage !== false;
-    const enableSummary = S.enable_long_term_summary_stage !== false;
-    let narrationTpl = enableNarration ? (S.narration_template || '').trim() : '';
-    let mainTpl = enableMain ? (S.main_response_template || '').trim() : '';
-    let longTermSummaryTpl = enableSummary ? (S.long_term_summary_template || '').trim() : '';
-    if (!enableMain) {
-        try { await updateSheetsView(assistantIndex); } catch { }
-        // Reset state to avoid accumulation on next assistant message
-        window.__stm_ms_state.pendingMultiStage = null;
-        return;
-    };
-    const { text } = __sanitizeDeepSeekOutput(thinking_raw, 'thinking');
+	const S = USER.tableBaseSetting || {};
+	const enableNarration = S.enable_narration_stage !== false;
+	const enableMain = S.enable_main_stage !== false;
+	const enableSummary = S.enable_long_term_summary_stage !== false;
+	let narrationTpl = enableNarration ? (S.narration_template || '').trim() : '';
+	let mainTpl = enableMain ? (S.main_response_template || '').trim() : '';
+	let longTermSummaryTpl = enableSummary ? (S.long_term_summary_template || '').trim() : '';
+	if (!enableMain) {
+		try { await updateSheetsView(assistantIndex); } catch { }
+		// Reset state to avoid accumulation on next assistant message
+		window.__stm_ms_state.pendingMultiStage = null;
+		return;
+	};
+	const { text } = __sanitizeDeepSeekOutput(thinking_raw, 'thinking');
 
-    let thinking_content = __stripTagBlocksFromText(text || '', __STAGE_INSTRUCTION_TAGS).trim();
+	let thinking_content = __stripTagBlocksFromText(text || '', __STAGE_INSTRUCTION_TAGS).trim();
 
-    const ctx = USER.getContext();
-    const previousSummary = getLongTermSummary();
-    const expand = (tpl, ctx) => __expandTemplateMacros(tpl, ctx);
-    const maxAttemptsSetting = 5;
+	const ctx = USER.getContext();
+	const previousSummary = getLongTermSummary();
+	const expand = (tpl, ctx) => __expandTemplateMacros(tpl, ctx);
+	const maxAttemptsSetting = 5;
 
-    async function callStage(messages) {
-        const useMainAPI = S.use_main_api === true;
-        const tryMain = async () => {
-            try {
-                const raw = await handleMainAPIRequest(messages, null, true);
-                if (raw === 'suspended') { console.warn('[callStage] Main API suspended by user'); return ''; }
-                if (typeof raw !== 'string') { console.warn('[callStage] Main API returned non-string:', raw); return ''; }
-                return raw.trim();
-            } catch (e) {
-                console.error('[callStage] Main API exception:', e);
-                return '';
-            }
-        };
-        const tryCustom = async () => {
-            try {
-                const raw = await handleCustomAPIRequest(messages, null, true, true);
-                if (raw === 'suspended') { console.warn('[callStage] Custom API suspended by user'); return ''; }
-                if (typeof raw !== 'string') { console.warn('[callStage] Custom API returned non-string:', raw); return ''; }
-                return raw.trim();
-            } catch (e) {
-                console.error('[callStage] Custom API exception:', e);
-                return '';
-            }
-        };
-        return await __stm_withInternalStageCall(async () =>
-            useMainAPI
-                ? (await tryMain() || await tryCustom() || '')
-                : (await tryCustom() || await tryMain() || '')
-        );
-    }
+	async function callStage(messages) {
+		const useMainAPI = S.use_main_api === true;
+		const tryMain = async () => {
+			try {
+				const raw = await handleMainAPIRequest(messages, null, true);
+				if (raw === 'suspended') { console.warn('[callStage] Main API suspended by user'); return ''; }
+				if (typeof raw !== 'string') { console.warn('[callStage] Main API returned non-string:', raw); return ''; }
+				return raw.trim();
+			} catch (e) {
+				console.error('[callStage] Main API exception:', e);
+				return '';
+			}
+		};
+		const tryCustom = async () => {
+			try {
+				const raw = await handleCustomAPIRequest(messages, null, true, true);
+				if (raw === 'suspended') { console.warn('[callStage] Custom API suspended by user'); return ''; }
+				if (typeof raw !== 'string') { console.warn('[callStage] Custom API returned non-string:', raw); return ''; }
+				return raw.trim();
+			} catch (e) {
+				console.error('[callStage] Custom API exception:', e);
+				return '';
+			}
+		};
+		return await __stm_withInternalStageCall(async () =>
+			useMainAPI
+				? (await tryMain() || await tryCustom() || '')
+				: (await tryCustom() || await tryMain() || '')
+		);
+	}
 
-    async function callStageWithRetry(stageName, payload, sanitizeStage) {
-        const maxAttempts = maxAttemptsSetting;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            let raw = '';
-            try { raw = await callStage(payload); } catch (e) {
-                console.warn(`[PostMultiStage:${stageName}] Exception on attempt ${attempt}:`, e);
-                raw = '';
-            }
-            const { text } = __sanitizeDeepSeekOutput(raw, sanitizeStage);
-            if (text && text.trim()) {
-                if (attempt > 1) console.log(`[PostMultiStage:${stageName}] Succeeded on retry attempt ${attempt}`);
-                return { text, stripped: '' };
-            }
-            if (attempt < maxAttempts) {
-                console.warn(`[PostMultiStage:${stageName}] Empty/failed response (attempt ${attempt}); retrying...`);
-                await new Promise(r => setTimeout(r, 6000 * attempt));
-            } else {
-                console.error(`[PostMultiStage:${stageName}] Failed after ${maxAttempts} attempts; giving up.`);
-            }
-        }
-        return { text: '', stripped: '' };
-    }
+	async function callStageWithRetry(stageName, payload, sanitizeStage) {
+		const maxAttempts = maxAttemptsSetting;
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			let raw = '';
+			try { raw = await callStage(payload); } catch (e) {
+				console.warn(`[PostMultiStage:${stageName}] Exception on attempt ${attempt}:`, e);
+				raw = '';
+			}
+			const { text } = __sanitizeDeepSeekOutput(raw, sanitizeStage);
+			if (text && text.trim()) {
+				if (attempt > 1) console.log(`[PostMultiStage:${stageName}] Succeeded on retry attempt ${attempt}`);
+				return { text, stripped: '' };
+			}
+			if (attempt < maxAttempts) {
+				console.warn(`[PostMultiStage:${stageName}] Empty/failed response (attempt ${attempt}); retrying...`);
+				await new Promise(r => setTimeout(r, 6000 * attempt));
+			} else {
+				console.error(`[PostMultiStage:${stageName}] Failed after ${maxAttempts} attempts; giving up.`);
+			}
+		}
+		return { text: '', stripped: '' };
+	}
 
-    // We already have a default LLM response at assistantIndex; append our stages onto that message
-
-
-    // MAIN
-    let mainResp = '';
-    const mainOnlyTableEditPrompt = String(window.__stm_ms_state?.pendingMultiStage?.mainTableEditPrompt || '').trim();
-    if (enableMain && (mainTpl || mainOnlyTableEditPrompt)) {
-        let mainPrompt = [
-            expand(mainTpl, {
-                user: globalNames.userName,
-                char: globalNames.charName,
-                thinking: thinking_content
-            }),
-            mainOnlyTableEditPrompt,
-        ].filter(Boolean).join('\n\n');
-        mainPrompt = __applyNameMacros(mainPrompt);
-        let stmBase2 = __stripTagBlocksFromText(stmBase, __NP_INSTRUCTION_TAGS).trim();
-        stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
-        const { rest, blocks, combined } = splitMpInstructions(stmBase2);
-        const filledPrompt = mainPrompt.replace('<anchor>', () => combined);
-        const wrapped = __wrapInstructionTag('maininstructions', filledPrompt);
-
-        let mainPromptA = rest.replace('<prompt>', () => wrapped);
-
-        // MAIN stage: sanitize returned content before reusing in later stages
-        const { text: mainText } = await callStageWithRetry('main', mainPromptA, 'main');
-        mainResp = __stripTagBlocksFromText(mainText || '', __STAGE_INSTRUCTION_TAGS).trim();
-        if (mainResp) {
-            appendBlockToAssistant(assistantIndex, 'main', mainResp, { triggerTableEdit: true });
-        }
-    }
-
-    // NARRATION
-    let narrationResp = '';
-    if (narrationTpl) {
-        let narrationPrompt = [
-            expand(narrationTpl, {
-                user: globalNames.userName,
-                char: globalNames.charName,
-                main: __stripTableEditBlocks(mainResp),
-                thinking: thinking_content
-            })
-        ].filter(Boolean).join('\n\n');
-        narrationPrompt = __applyNameMacros(narrationPrompt);
-        let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
-        stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
-        const { rest, blocks, combined } = splitNpInstructions(stmBase2);
-        const filledPrompt = narrationPrompt.replace('<anchor>', () => combined);
-        const wrapped = __wrapInstructionTag('narrationinstructions', filledPrompt);
-
-        let narrationPromptA = rest.replace('<prompt>', () => wrapped);
+	// We already have a default LLM response at assistantIndex; append our stages onto that message
 
 
-        // narrationPromptA=applyReplaceInPlace(narrationPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
-        // NARRATION stage: sanitize returned content before summary stage
-        const { text: narrationText } = await callStageWithRetry('narration', narrationPromptA, 'narration');
-        narrationResp = __stripTagBlocksFromText(narrationText || '', __STAGE_INSTRUCTION_TAGS).trim();
-        appendBlockToAssistant(assistantIndex, 'narration', narrationResp || '(no narration)', { triggerTableEdit: false });
-    }
+	// MAIN
+	let mainResp = '';
+	const mainOnlyTableEditPrompt = String(window.__stm_ms_state?.pendingMultiStage?.mainTableEditPrompt || '').trim();
+	if (enableMain && (mainTpl || mainOnlyTableEditPrompt)) {
+		let mainPrompt = [
+			expand(mainTpl, {
+				user: globalNames.userName,
+				char: globalNames.charName,
+				thinking: thinking_content
+			}),
+			mainOnlyTableEditPrompt,
+		].filter(Boolean).join('\n\n');
+		mainPrompt = __applyNameMacros(mainPrompt);
+		let stmBase2 = __stripTagBlocksFromText(stmBase, __NP_INSTRUCTION_TAGS).trim();
+		stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
+		const { rest, blocks, combined } = splitMpInstructions(stmBase2);
+		const filledPrompt = mainPrompt.replace('<anchor>', () => combined);
+		const wrapped = __wrapInstructionTag('maininstructions', filledPrompt);
 
-    // SUMMARY (store only)
-    if (longTermSummaryTpl) {
-        // const ui = __getLastUserMessageIndex();
-        // const chatArr = USER.getContext()?.chat || [];
-        // const lastUserMessage = ui !== -1
-        //     ? (typeof chatArr[ui]?.content === 'string'
-        //         ? chatArr[ui].content
-        //         : (typeof chatArr[ui]?.mes === 'string' ? chatArr[ui].mes : ''))
-        //     : '';
+		let mainPromptA = rest.replace('<prompt>', () => wrapped);
 
-        // let summaryPrompt = [
-        //     `<PREVIOUS_SUMMARY>\n${previousSummary || '(none)'}\n</PREVIOUS_SUMMARY>`,
-        //     expand(longTermSummaryTpl, {
-        //         user: globalNames.userName,
-        //         char: globalNames.charName,
-        //         narration: narrationResp,
-        //         thinking: thinking_content, 
-        //         main: __stripTableEditBlocks(mainResp)
-        //     })
-        // ].filter(Boolean).join('\n\n');
+		// MAIN stage: sanitize returned content before reusing in later stages
+		const { text: mainText } = await callStageWithRetry('main', mainPromptA, 'main');
+		mainResp = __stripTagBlocksFromText(mainText || '', __STAGE_INSTRUCTION_TAGS).trim();
+		if (mainResp) {
+			appendBlockToAssistant(assistantIndex, 'main', mainResp, { triggerTableEdit: true });
+		}
+	}
 
-        let summaryPrompt = [
-            expand(longTermSummaryTpl, {
-                user: globalNames.userName,
-                char: globalNames.charName,
-                narration: narrationResp,
-                thinking: thinking_content,
-                main: __stripTableEditBlocks(mainResp)
-            })
-        ].filter(Boolean).join('\n\n');
-        summaryPrompt = __applyNameMacros(summaryPrompt);
-        let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
-        stmBase2 = __stripTagBlocksFromText(stmBase2, __NP_INSTRUCTION_TAGS).trim();
-        const { rest, blocks, combined } = splitSpInstructions(stmBase2);
-        const filledPrompt = summaryPrompt.replace('<anchor>', () => combined);
-        const wrapped = __wrapInstructionTag('summaryinstructions', filledPrompt);
+	// NARRATION
+	let narrationResp = '';
+	if (narrationTpl) {
+		let narrationPrompt = [
+			expand(narrationTpl, {
+				user: globalNames.userName,
+				char: globalNames.charName,
+				main: __stripTableEditBlocks(mainResp),
+				thinking: thinking_content
+			})
+		].filter(Boolean).join('\n\n');
+		narrationPrompt = __applyNameMacros(narrationPrompt);
+		let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
+		stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
+		const { rest, blocks, combined } = splitNpInstructions(stmBase2);
+		const filledPrompt = narrationPrompt.replace('<anchor>', () => combined);
+		const wrapped = __wrapInstructionTag('narrationinstructions', filledPrompt);
 
-        // Summary stage skips the injected <memory> block: keep only what is below <summary_sep>
-        let summaryPromptA = __cutBeforeSummarySep(rest).replace('<prompt>', () => wrapped);
+		let narrationPromptA = rest.replace('<prompt>', () => wrapped);
 
-        const { text: summaryText } = await callStageWithRetry('summary', summaryPromptA, 'summary');
-        summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
-        appendBlockToAssistant(assistantIndex, 'summary', summaryResp || '(no summary)', { triggerTableEdit: true });
-        // let summaryPromptA = stmBase + '\n' + __wrapInstructionTag('summaryinstructions', summaryPrompt);
 
-        // // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
-        // // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sex>[\s\S]*?<\/_sex>/gi, '');
+		// narrationPromptA=applyReplaceInPlace(narrationPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
+		// NARRATION stage: sanitize returned content before summary stage
+		const { text: narrationText } = await callStageWithRetry('narration', narrationPromptA, 'narration');
+		narrationResp = __stripTagBlocksFromText(narrationText || '', __STAGE_INSTRUCTION_TAGS).trim();
+		appendBlockToAssistant(assistantIndex, 'narration', narrationResp || '(no narration)', { triggerTableEdit: false });
+	}
 
-        // const { text: summaryRaw } = await callStageWithRetry('summary', summaryPromptA, 'main');
-        // const summaryResp = __stripTagBlocksFromText(summaryRaw || '', __STAGE_INSTRUCTION_TAGS).trim();
-        // updateLongTermSummary({
-        //     narration: narrationResp,
-        //     thinking: '',
-        //     main: mainResp,
-        //     summary: summaryResp,
-        //     userMessage: lastUserMessage,
-        //     assistantIndex
-        // });
-    }
+	// SUMMARY (store only)
+	if (longTermSummaryTpl) {
+		// const ui = __getLastUserMessageIndex();
+		// const chatArr = USER.getContext()?.chat || [];
+		// const lastUserMessage = ui !== -1
+		//     ? (typeof chatArr[ui]?.content === 'string'
+		//         ? chatArr[ui].content
+		//         : (typeof chatArr[ui]?.mes === 'string' ? chatArr[ui].mes : ''))
+		//     : '';
 
-    // At the end of __runPostDefaultMultiStage:
-    try { await ctx.saveChat?.(); } catch { }
-    try { await updateSheetsView(assistantIndex); } catch { }
-    // Reset state to avoid accumulation on next assistant message
-    window.__stm_ms_state.pendingMultiStage = null;
+		// let summaryPrompt = [
+		//     `<PREVIOUS_SUMMARY>\n${previousSummary || '(none)'}\n</PREVIOUS_SUMMARY>`,
+		//     expand(longTermSummaryTpl, {
+		//         user: globalNames.userName,
+		//         char: globalNames.charName,
+		//         narration: narrationResp,
+		//         thinking: thinking_content,
+		//         main: __stripTableEditBlocks(mainResp)
+		//     })
+		// ].filter(Boolean).join('\n\n');
+
+		let summaryPrompt = [
+			expand(longTermSummaryTpl, {
+				user: globalNames.userName,
+				char: globalNames.charName,
+				narration: narrationResp,
+				thinking: thinking_content,
+				main: __stripTableEditBlocks(mainResp)
+			})
+		].filter(Boolean).join('\n\n');
+		summaryPrompt = __applyNameMacros(summaryPrompt);
+		let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
+		stmBase2 = __stripTagBlocksFromText(stmBase2, __NP_INSTRUCTION_TAGS).trim();
+		const { rest, blocks, combined } = splitSpInstructions(stmBase2);
+		const filledPrompt = summaryPrompt.replace('<anchor>', () => combined);
+		const wrapped = __wrapInstructionTag('summaryinstructions', filledPrompt);
+
+		// Summary stage skips the injected <memory> block: keep only what is below <summary_sep>
+		let summaryPromptA = __cutBeforeSummarySep(rest).replace('<prompt>', () => wrapped);
+
+		const { text: summaryText } = await callStageWithRetry('summary', summaryPromptA, 'summary');
+		summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
+		let summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
+		appendBlockToAssistant(assistantIndex, 'summary', summaryResp || '(no summary)', { triggerTableEdit: true });
+		// let summaryPromptA = stmBase + '\n' + __wrapInstructionTag('summaryinstructions', summaryPrompt);
+
+		// // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
+		// // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sex>[\s\S]*?<\/_sex>/gi, '');
+
+		// const { text: summaryRaw } = await callStageWithRetry('summary', summaryPromptA, 'main');
+		// const summaryResp = __stripTagBlocksFromText(summaryRaw || '', __STAGE_INSTRUCTION_TAGS).trim();
+		// updateLongTermSummary({
+		//     narration: narrationResp,
+		//     thinking: '',
+		//     main: mainResp,
+		//     summary: summaryResp,
+		//     userMessage: lastUserMessage,
+		//     assistantIndex
+		// });
+	}
+
+	// At the end of __runPostDefaultMultiStage:
+	try { await ctx.saveChat?.(); } catch { }
+	try { await updateSheetsView(assistantIndex); } catch { }
+	// Reset state to avoid accumulation on next assistant message
+	window.__stm_ms_state.pendingMultiStage = null;
 }
 
 // === MODIFY: initTableDataWithRag -> use stored long-term summary instead of RAG for {{long_term_memory}} ===
 async function initTableDataWithRag(eventData) {
-    const template = USER.tableBaseSetting.message_template || '';
-    const { memoryTemplate, mainTableEditTemplate } = __splitMessageTemplateForStages(template);
+	const template = USER.tableBaseSetting.message_template || '';
+	const { memoryTemplate, mainTableEditTemplate } = __splitMessageTemplateForStages(template);
 
-    const piece =
-        (BASE.getReferencePiece && BASE.getReferencePiece()) ||
-        (function () {
-            const chat = USER.getContext()?.chat || [];
-            for (let i = chat.length - 1; i >= 0; i--) {
-                if (chat[i]?.hash_sheets) return chat[i];
-            }
-            return null;
-        })();
+	const piece =
+		(BASE.getReferencePiece && BASE.getReferencePiece()) ||
+		(function () {
+			const chat = USER.getContext()?.chat || [];
+			for (let i = chat.length - 1; i >= 0; i--) {
+				if (chat[i]?.hash_sheets) return chat[i];
+			}
+			return null;
+		})();
 
-    let tableData = '';
-    if (piece) {
-        tableData = _migrateAndExportFullMemoryTable(piece);
-        if (!tableData) {
-            tableData = getTablePromptByPiece(piece, false);
-        }
-    }
+	let tableData = '';
+	if (piece) {
+		tableData = _migrateAndExportFullMemoryTable(piece);
+		if (!tableData) {
+			tableData = getTablePromptByPiece(piece, false);
+		}
+	}
 
-    // Previously: fetch ragText and inject into {{long_term_memory}}.
-    // Now: use persistent long-term summary (branch-based).
-    const longTermSummary = getLongTermSummary();
+	// Previously: fetch ragText and inject into {{long_term_memory}}.
+	// Now: use persistent long-term summary (branch-based).
+	const longTermSummary = getLongTermSummary();
 
-    let replacedMemory = memoryTemplate.replace(/{{tableData}}/g, tableData);
-    replacedMemory = replacedMemory.replace(/{{long_term_memory}}/g, longTermSummary);
+	let replacedMemory = memoryTemplate.replace(/{{tableData}}/g, tableData);
+	replacedMemory = replacedMemory.replace(/{{long_term_memory}}/g, longTermSummary);
 
-    let replacedMainOnly = mainTableEditTemplate.replace(/{{tableData}}/g, tableData);
-    replacedMainOnly = replacedMainOnly.replace(/{{long_term_memory}}/g, longTermSummary);
+	let replacedMainOnly = mainTableEditTemplate.replace(/{{tableData}}/g, tableData);
+	replacedMainOnly = replacedMainOnly.replace(/{{long_term_memory}}/g, longTermSummary);
 
-    if (!template.includes('{{tableData}}')) {
-        console.warn('[Memory Enhancement] message_template missing {{tableData}}.');
-    } else if (!tableData) {
-        console.warn('[Memory Enhancement] Memory Table export empty.');
-    }
-    if (template.includes('{{long_term_memory}}') && !longTermSummary) {
-        console.warn('[LongTermSummary] No stored long-term summary yet for this branch.');
-    }
+	if (!template.includes('{{tableData}}')) {
+		console.warn('[Memory Enhancement] message_template missing {{tableData}}.');
+	} else if (!tableData) {
+		console.warn('[Memory Enhancement] Memory Table export empty.');
+	}
+	if (template.includes('{{long_term_memory}}') && !longTermSummary) {
+		console.warn('[LongTermSummary] No stored long-term summary yet for this branch.');
+	}
 
-    return {
-        memoryPrompt: replaceUserTag(replacedMemory),
-        mainTableEditPrompt: replaceUserTag(replacedMainOnly),
-    };
+	return {
+		memoryPrompt: replaceUserTag(replacedMemory),
+		mainTableEditPrompt: replaceUserTag(replacedMainOnly),
+	};
 }
 /**
- * 修复值中不正确的转义单引号
- */
+	* 修复值中不正确的转义单引号
+	*/
 function fixUnescapedSingleQuotes(value) {
-    if (typeof value === 'string') {
-        return value.replace(/\\'/g, "'");
-    }
-    if (typeof value === 'object' && value !== null) {
-        for (const key in value) {
-            if (Object.prototype.hasOwnProperty.call(value, key)) {
-                value[key] = fixUnescapedSingleQuotes(value[key]);
-            }
-        }
-    }
-    return value;
+	if (typeof value === 'string') {
+		return value.replace(/\\'/g, "'");
+	}
+	if (typeof value === 'object' && value !== null) {
+		for (const key in value) {
+			if (Object.prototype.hasOwnProperty.call(value, key)) {
+				value[key] = fixUnescapedSingleQuotes(value[key]);
+			}
+		}
+	}
+	return value;
 }
 
 /**
- * 通过表格索引查找表格结构
- */
+	* 通过表格索引查找表格结构
+	*/
 export function findTableStructureByIndex(index) {
-    return USER.tableBaseSetting.tableStructure[index];
+	return USER.tableBaseSetting.tableStructure[index];
 }
 
 /**
- * 检查数据是否为Sheet实例
- */
+	* 检查数据是否为Sheet实例
+	*/
 function checkPrototype(dataTable) {
-    return dataTable;
+	return dataTable;
 }
 
 export function buildSheetsByTemplates(targetPiece) {
-    BASE.sheetsData.context = [];
-    const templates = BASE.templates;
-    templates.forEach(template => {
-        if (template.enable === false) return;
-        if (!template || !template.hashSheet || !Array.isArray(template.hashSheet) ||
-            template.hashSheet.length === 0 || !Array.isArray(template.hashSheet[0]) ||
-            !template.cellHistory || !Array.isArray(template.cellHistory)) {
-            console.error(`[Memory Enhancement] 无效模板结构，跳过:`, template);
-            return;
-        }
-        try {
-            const newSheet = BASE.createChatSheetByTemp(template);
-            newSheet.save(targetPiece);
-        } catch (error) {
-            EDITOR.error(`[Memory Enhancement] 创建或保存模板失败:`, error.message, error);
-        }
-    });
-    BASE.updateSelectBySheetStatus();
-    USER.saveChat();
+	BASE.sheetsData.context = [];
+	const templates = BASE.templates;
+	templates.forEach(template => {
+		if (template.enable === false) return;
+		if (!template || !template.hashSheet || !Array.isArray(template.hashSheet) ||
+			template.hashSheet.length === 0 || !Array.isArray(template.hashSheet[0]) ||
+			!template.cellHistory || !Array.isArray(template.cellHistory)) {
+			console.error(`[Memory Enhancement] 无效模板结构，跳过:`, template);
+			return;
+		}
+		try {
+			const newSheet = BASE.createChatSheetByTemp(template);
+			newSheet.save(targetPiece);
+		} catch (error) {
+			EDITOR.error(`[Memory Enhancement] 创建或保存模板失败:`, error.message, error);
+		}
+	});
+	BASE.updateSelectBySheetStatus();
+	USER.saveChat();
 }
 
 /**
- * 转化旧表格为sheets
- */
+	* 转化旧表格为sheets
+	*/
 export function convertOldTablesToNewSheets(oldTableList, targetPiece) {
-    const sheets = [];
-    for (const oldTable of oldTableList) {
-        const valueSheet = [oldTable.columns, ...oldTable.content].map(row => ['', ...row]);
-        const cols = valueSheet[0].length;
-        const rows = valueSheet.length;
-        const targetSheetUid = BASE.sheetsData.context.find(sheet => sheet.name === oldTable.tableName)?.uid;
-        if (targetSheetUid) {
-            const targetSheet = BASE.getChatSheet(targetSheetUid);
-            targetSheet.rebuildHashSheetByValueSheet(valueSheet);
-            targetSheet.save(targetPiece);
-            addOldTablePrompt(targetSheet);
-            sheets.push(targetSheet);
-            continue;
-        }
-        const newSheet = BASE.createChatSheet(cols, rows);
-        newSheet.name = oldTable.tableName;
-        newSheet.domain = SheetBase.SheetDomain.chat;
-        newSheet.type = SheetBase.SheetType.dynamic;
-        newSheet.enable = oldTable.enable;
-        newSheet.required = oldTable.Required;
-        newSheet.tochat = true;
-        newSheet.triggerSend = false;
-        newSheet.triggerSendDeep = 1;
+	const sheets = [];
+	for (const oldTable of oldTableList) {
+		const valueSheet = [oldTable.columns, ...oldTable.content].map(row => ['', ...row]);
+		const cols = valueSheet[0].length;
+		const rows = valueSheet.length;
+		const targetSheetUid = BASE.sheetsData.context.find(sheet => sheet.name === oldTable.tableName)?.uid;
+		if (targetSheetUid) {
+			const targetSheet = BASE.getChatSheet(targetSheetUid);
+			targetSheet.rebuildHashSheetByValueSheet(valueSheet);
+			targetSheet.save(targetPiece);
+			addOldTablePrompt(targetSheet);
+			sheets.push(targetSheet);
+			continue;
+		}
+		const newSheet = BASE.createChatSheet(cols, rows);
+		newSheet.name = oldTable.tableName;
+		newSheet.domain = SheetBase.SheetDomain.chat;
+		newSheet.type = SheetBase.SheetType.dynamic;
+		newSheet.enable = oldTable.enable;
+		newSheet.required = oldTable.Required;
+		newSheet.tochat = true;
+		newSheet.triggerSend = false;
+		newSheet.triggerSendDeep = 1;
 
-        addOldTablePrompt(newSheet);
-        newSheet.data.description = `${oldTable.note}\n${oldTable.initNode}\n${oldTable.insertNode}\n${oldTable.updateNode}\n${oldTable.deleteNode}`;
+		addOldTablePrompt(newSheet);
+		newSheet.data.description = `${oldTable.note}\n${oldTable.initNode}\n${oldTable.insertNode}\n${oldTable.updateNode}\n${oldTable.deleteNode}`;
 
-        valueSheet.forEach((row, rowIndex) => {
-            row.forEach((value, colIndex) => {
-                const cell = newSheet.findCellByPosition(rowIndex, colIndex);
-                cell.data.value = value;
-            });
-        });
+		valueSheet.forEach((row, rowIndex) => {
+			row.forEach((value, colIndex) => {
+				const cell = newSheet.findCellByPosition(rowIndex, colIndex);
+				cell.data.value = value;
+			});
+		});
 
-        newSheet.save(targetPiece);
-        sheets.push(newSheet);
-    }
-    console.log("转换旧表格数据为新表格数据", sheets);
-    return sheets;
+		newSheet.save(targetPiece);
+		sheets.push(newSheet);
+	}
+	console.log("转换旧表格数据为新表格数据", sheets);
+	return sheets;
 }
 /**
- * Applies the short term memory window.
- * Keeps only the last `n` messages visible; hides all earlier ones.
- * When n <= 0 all messages are shown.
- * @param {number} [nOverride] Optional override (used when user changes setting)
- */
+	* Applies the short term memory window.
+	* Keeps only the last `n` messages visible; hides all earlier ones.
+	* When n <= 0 all messages are shown.
+	* @param {number} [nOverride] Optional override (used when user changes setting)
+	*/
 // PATCH: assistant-based short-term memory — keep ONLY last N assistant messages + their preceding user messages
 // PATCH: Rewritten short-term memory window logic (robust + idempotent)
 async function applyShortTermMemoryWindow(nOverride) {
-    try {
-        let rawN = (typeof nOverride === 'number')
-            ? nOverride
-            : (parseInt(USER.tableBaseSetting.short_term_memory, 10) || 0);
+	try {
+		let rawN = (typeof nOverride === 'number')
+			? nOverride
+			: (parseInt(USER.tableBaseSetting.short_term_memory, 10) || 0);
 
-        const chat = USER.getContext()?.chat || [];
-        if (!Array.isArray(chat) || chat.length === 0) return;
+		const chat = USER.getContext()?.chat || [];
+		if (!Array.isArray(chat) || chat.length === 0) return;
 
-        const total = chat.length;
-        const disabled = rawN < 0;
+		const total = chat.length;
+		const disabled = rawN < 0;
 
-        // Translate assistant-count to rough message count (assistant + preceding user)
-        let keepCount = disabled ? total : Math.min(total, rawN * 2);
+		// Translate assistant-count to rough message count (assistant + preceding user)
+		let keepCount = disabled ? total : Math.min(total, rawN * 2);
 
-        // Compute start index of window to remain visible
-        const keepStartIndex = total - keepCount;
+		// Compute start index of window to remain visible
+		const keepStartIndex = total - keepCount;
 
-        // Idempotency: skip if same window already applied
-        const cacheKey = disabled ? 'ALL' : `${keepStartIndex}:${total}`;
-        if (applyShortTermMemoryWindow._lastApplied === cacheKey) return;
-        applyShortTermMemoryWindow._lastApplied = cacheKey;
+		// Idempotency: skip if same window already applied
+		const cacheKey = disabled ? 'ALL' : `${keepStartIndex}:${total}`;
+		if (applyShortTermMemoryWindow._lastApplied === cacheKey) return;
+		applyShortTermMemoryWindow._lastApplied = cacheKey;
 
-        const promises = [];
-        for (let i = 0; i < total; i++) {
-            const show = disabled || i >= keepStartIndex;
-            promises.push(hideChatMessageRange(i, i, show));
-        }
-        await Promise.all(promises);
-    } catch (e) {
-        console.warn('[ShortTermMemory] Failed (assistant+preceding-user mode):', e);
-    }
+		const promises = [];
+		for (let i = 0; i < total; i++) {
+			const show = disabled || i >= keepStartIndex;
+			promises.push(hideChatMessageRange(i, i, show));
+		}
+		await Promise.all(promises);
+	} catch (e) {
+		console.warn('[ShortTermMemory] Failed (assistant+preceding-user mode):', e);
+	}
 }
 function addOldTablePrompt(sheet) {
-    const tableStructure = USER.tableBaseSetting.tableStructure.find(table => table.tableName === sheet.name);
-    if (!tableStructure) return false;
-    const source = sheet.source;
-    source.required = tableStructure.Required;
-    source.data.initNode = tableStructure.initNode;
-    source.data.insertNode = tableStructure.insertNode;
-    source.data.updateNode = tableStructure.updateNode;
-    source.data.deleteNode = tableStructure.deleteNode;
-    source.data.note = tableStructure.note;
+	const tableStructure = USER.tableBaseSetting.tableStructure.find(table => table.tableName === sheet.name);
+	if (!tableStructure) return false;
+	const source = sheet.source;
+	source.required = tableStructure.Required;
+	source.data.initNode = tableStructure.initNode;
+	source.data.insertNode = tableStructure.insertNode;
+	source.data.updateNode = tableStructure.updateNode;
+	source.data.deleteNode = tableStructure.deleteNode;
+	source.data.note = tableStructure.note;
 }
 
 /**
- * 寻找下一个含有表格数据的消息
- */
+	* 寻找下一个含有表格数据的消息
+	*/
 export function findNextChatWhitTableData(startIndex, isIncludeStartIndex = false) {
-    if (startIndex === -1) return { index: -1, chat: null };
-    const chat = USER.getContext().chat;
-    for (let i = isIncludeStartIndex ? startIndex : startIndex + 1; i < chat.length; i++) {
-        if (chat[i].is_user === false && chat[i].dataTable) {
-            checkPrototype(chat[i].dataTable);
-            return { index: i, chat: chat[i] };
-        }
-    }
-    return { index: -1, chat: null };
+	if (startIndex === -1) return { index: -1, chat: null };
+	const chat = USER.getContext().chat;
+	for (let i = isIncludeStartIndex ? startIndex : startIndex + 1; i < chat.length; i++) {
+		if (chat[i].is_user === false && chat[i].dataTable) {
+			checkPrototype(chat[i].dataTable);
+			return { index: i, chat: chat[i] };
+		}
+	}
+	return { index: -1, chat: null };
 }
 /* === PATCH: Full Memory Table injection with Cognitive Impact migration ===
-   Add this block (only once) anywhere above initTableData (e.g. near other helper funcs).
+			Add this block (only once) anywhere above initTableData (e.g. near other helper funcs).
 */
 function _migrateAndExportFullMemoryTable(piece) {
-    if (!piece?.hash_sheets) return '';
-    const sheets = BASE.hashSheetsToSheets(piece.hash_sheets)
-        .filter(s => s && s.name === 'Memory Table' && s.enable && s.sendToContext !== false);
-    if (!sheets.length) return '';
+	if (!piece?.hash_sheets) return '';
+	const sheets = BASE.hashSheetsToSheets(piece.hash_sheets)
+		.filter(s => s && s.name === 'Memory Table' && s.enable && s.sendToContext !== false);
+	if (!sheets.length) return '';
 
-    const ALL_LINES = [];
-    sheets.forEach((sheet, si) => {
-        // Header
-        const headerRow = sheet.getCellsByRowIndex(0).slice(1);
-        let headers = headerRow.map(c => c.data.value || '');
-        let impactIndex = headers.indexOf('Cognitive Impact');
-        if (impactIndex === -1) {
-            headers.push('Cognitive Impact');
-            impactIndex = headers.length - 1;
-        }
-        ALL_LINES.push(`[${si}:${sheet.name}]`);
-        ALL_LINES.push(headers.join(' | '));
+	const ALL_LINES = [];
+	sheets.forEach((sheet, si) => {
+		// Header
+		const headerRow = sheet.getCellsByRowIndex(0).slice(1);
+		let headers = headerRow.map(c => c.data.value || '');
+		let impactIndex = headers.indexOf('Cognitive Impact');
+		if (impactIndex === -1) {
+			headers.push('Cognitive Impact');
+			impactIndex = headers.length - 1;
+		}
+		ALL_LINES.push(`[${si}:${sheet.name}]`);
+		ALL_LINES.push(headers.join(' | '));
 
-        // Body rows
-        for (let r = 1; r < sheet.getRowCount(); r++) {
-            const cells = sheet.getCellsByRowIndex(r).slice(1);
-            const rowValues = cells.map(c => (c.data.value ?? '').toString());
-            // Pad in case column count increased
-            while (rowValues.length < headers.length) rowValues.push('');
-            // Fill Cognitive Impact default if empty
-            if (!rowValues[impactIndex] || !rowValues[impactIndex].trim()) {
-                rowValues[impactIndex] = 'high';
-                // Persist change into sheet cell if physically exists
-                if (impactIndex < cells.length) {
-                    cells[impactIndex].data.value = 'high';
-                }
-            }
-            ALL_LINES.push(rowValues.join(' | '));
-        }
-        ALL_LINES.push('');
-        // Save sheet if any modifications were applied
-        sheet.save(piece, true);
-    });
+		// Body rows
+		for (let r = 1; r < sheet.getRowCount(); r++) {
+			const cells = sheet.getCellsByRowIndex(r).slice(1);
+			const rowValues = cells.map(c => (c.data.value ?? '').toString());
+			// Pad in case column count increased
+			while (rowValues.length < headers.length) rowValues.push('');
+			// Fill Cognitive Impact default if empty
+			if (!rowValues[impactIndex] || !rowValues[impactIndex].trim()) {
+				rowValues[impactIndex] = 'high';
+				// Persist change into sheet cell if physically exists
+				if (impactIndex < cells.length) {
+					cells[impactIndex].data.value = 'high';
+				}
+			}
+			ALL_LINES.push(rowValues.join(' | '));
+		}
+		ALL_LINES.push('');
+		// Save sheet if any modifications were applied
+		sheet.save(piece, true);
+	});
 
-    return ALL_LINES.join('\n').trim();
+	return ALL_LINES.join('\n').trim();
 }
 /**
- * 生成表格总体提示词
- */
+	* 生成表格总体提示词
+	*/
 /* === PATCH: Replace existing initTableData with this version === */
 export function initTableData(eventData) {
-    const template = USER.tableBaseSetting.message_template || '';
-    // Prefer reference piece, fallback to last with sheets
-    const piece =
-        (BASE.getReferencePiece && BASE.getReferencePiece()) ||
-        (function () {
-            const chat = USER.getContext()?.chat || [];
-            for (let i = chat.length - 1; i >= 0; i--) {
-                if (chat[i]?.hash_sheets) return chat[i];
-            }
-            return null;
-        })();
+	const template = USER.tableBaseSetting.message_template || '';
+	// Prefer reference piece, fallback to last with sheets
+	const piece =
+		(BASE.getReferencePiece && BASE.getReferencePiece()) ||
+		(function () {
+			const chat = USER.getContext()?.chat || [];
+			for (let i = chat.length - 1; i >= 0; i--) {
+				if (chat[i]?.hash_sheets) return chat[i];
+			}
+			return null;
+		})();
 
-    let tableData = '';
-    if (piece) {
-        // Use full Memory Table export (all rows) with migration
-        tableData = _migrateAndExportFullMemoryTable(piece);
-        // Fallback: if memory table absent, keep previous generic behavior
-        if (!tableData) {
-            tableData = getTablePromptByPiece(piece, false);
-        }
-    }
+	let tableData = '';
+	if (piece) {
+		// Use full Memory Table export (all rows) with migration
+		tableData = _migrateAndExportFullMemoryTable(piece);
+		// Fallback: if memory table absent, keep previous generic behavior
+		if (!tableData) {
+			tableData = getTablePromptByPiece(piece, false);
+		}
+	}
 
-    const replaced = template.replace(/{{tableData}}/g, tableData);
-    if (!template.includes('{{tableData}}')) {
-        console.warn('[Memory Enhancement] message_template missing {{tableData}}.');
-    } else if (!tableData) {
-        console.warn('[Memory Enhancement] Memory Table export empty (no rows or no table).');
-    }
-    return replaceUserTag(replaced);
+	const replaced = template.replace(/{{tableData}}/g, tableData);
+	if (!template.includes('{{tableData}}')) {
+		console.warn('[Memory Enhancement] message_template missing {{tableData}}.');
+	} else if (!tableData) {
+		console.warn('[Memory Enhancement] Memory Table export empty (no rows or no table).');
+	}
+	return replaceUserTag(replaced);
 }
 
 /**
- * 获取表格提示词
- */
+	* 获取表格提示词
+	*/
 export function getTablePrompt(eventData, isPureData = false) {
-    let piece = null;
-    try {
-        piece = BASE.getReferencePiece && BASE.getReferencePiece();
-    } catch (_) { }
-    if (!piece) {
-        piece = _findFallbackSheetsPiece();
-        if (!piece) {
-            console.warn('[Memory Enhancement] No sheets piece found. Returning empty table prompt.');
-            return '';
-        }
-    }
-    const prompt = getTablePromptByPiece(piece, isPureData);
-    if (!prompt.trim()) {
-        // If structure exists but no rows, optionally synthesize headers (only once)
-        try {
-            const sheets = BASE.hashSheetsToSheets(piece.hash_sheets || {});
-            const enabled = sheets.filter(s => s.enable && s.sendToContext !== false);
-            if (enabled.length) {
-                // Build a minimal header-only representation to avoid leaving {{tableData}} blank
-                const headerBlocks = enabled.map((s, i) => {
-                    const headers = s.getCellsByRowIndex(0).slice(1).map(c => c.data.value || '').join(' | ');
-                    return `[${i}:${s.name}]\n${headers}\n(表格暂无数据 / no rows yet)`;
-                }).join('\n\n');
-                return headerBlocks;
-            }
-        } catch (e) {
-            console.warn('[Memory Enhancement] Could not synthesize header-only table prompt:', e);
-        }
-    }
-    return prompt;
+	let piece = null;
+	try {
+		piece = BASE.getReferencePiece && BASE.getReferencePiece();
+	} catch (_) { }
+	if (!piece) {
+		piece = _findFallbackSheetsPiece();
+		if (!piece) {
+			console.warn('[Memory Enhancement] No sheets piece found. Returning empty table prompt.');
+			return '';
+		}
+	}
+	const prompt = getTablePromptByPiece(piece, isPureData);
+	if (!prompt.trim()) {
+		// If structure exists but no rows, optionally synthesize headers (only once)
+		try {
+			const sheets = BASE.hashSheetsToSheets(piece.hash_sheets || {});
+			const enabled = sheets.filter(s => s.enable && s.sendToContext !== false);
+			if (enabled.length) {
+				// Build a minimal header-only representation to avoid leaving {{tableData}} blank
+				const headerBlocks = enabled.map((s, i) => {
+					const headers = s.getCellsByRowIndex(0).slice(1).map(c => c.data.value || '').join(' | ');
+					return `[${i}:${s.name}]\n${headers}\n(表格暂无数据 / no rows yet)`;
+				}).join('\n\n');
+				return headerBlocks;
+			}
+		} catch (e) {
+			console.warn('[Memory Enhancement] Could not synthesize header-only table prompt:', e);
+		}
+	}
+	return prompt;
 }
 
 /**
- * Internal fallback: locate a piece that still has hash_sheets when BASE.getReferencePiece() is null.
- */
+	* Internal fallback: locate a piece that still has hash_sheets when BASE.getReferencePiece() is null.
+	*/
 function _findFallbackSheetsPiece() {
-    try {
-        if (USER.getChatPiece) {
-            const { piece } = USER.getChatPiece() || {};
-            if (piece?.hash_sheets) return piece;
-        }
-        const chat = USER.getContext()?.chat || [];
-        for (let i = chat.length - 1; i >= 0; i--) {
-            if (chat[i] && chat[i].hash_sheets) return chat[i];
-        }
-    } catch (e) {
-        console.warn('[Memory Enhancement] _findFallbackSheetsPiece failed:', e);
-    }
-    return null;
+	try {
+		if (USER.getChatPiece) {
+			const { piece } = USER.getChatPiece() || {};
+			if (piece?.hash_sheets) return piece;
+		}
+		const chat = USER.getContext()?.chat || [];
+		for (let i = chat.length - 1; i >= 0; i--) {
+			if (chat[i] && chat[i].hash_sheets) return chat[i];
+		}
+	} catch (e) {
+		console.warn('[Memory Enhancement] _findFallbackSheetsPiece failed:', e);
+	}
+	return null;
 }
 
 /**
- * Re‑added: Build table prompt text from a specific piece.
- * @param {Object} piece Chat piece containing hash_sheets
- * @param {boolean} isPureData If true, only include minimal data sections
- * @returns {string}
- */
+	* Re‑added: Build table prompt text from a specific piece.
+	* @param {Object} piece Chat piece containing hash_sheets
+	* @param {boolean} isPureData If true, only include minimal data sections
+	* @returns {string}
+	*/
 export function getTablePromptByPiece(piece, isPureData = false) {
-    if (!piece || !piece.hash_sheets) return '';
-    try {
-        const sheets = BASE.hashSheetsToSheets(piece.hash_sheets)
-            .filter(sheet => sheet?.enable)
-            .filter(sheet => sheet.sendToContext !== false);
+	if (!piece || !piece.hash_sheets) return '';
+	try {
+		const sheets = BASE.hashSheetsToSheets(piece.hash_sheets)
+			.filter(sheet => sheet?.enable)
+			.filter(sheet => sheet.sendToContext !== false);
 
-        if (!sheets.length) return '';
+		if (!sheets.length) return '';
 
-        // Decide which table text sections to include
-        const customParts = isPureData
-            ? ['title', 'headers', 'rows']
-            : ['title', 'node', 'headers', 'rows', 'editRules'];
+		// Decide which table text sections to include
+		const customParts = isPureData
+			? ['title', 'headers', 'rows']
+			: ['title', 'node', 'headers', 'rows', 'editRules'];
 
-        return sheets
-            .map((sheet, index) => {
-                try {
-                    return sheet.getTableText(index, customParts, piece);
-                } catch (e) {
-                    console.warn('[Memory Enhancement] getTableText failed for sheet', sheet?.name, e);
-                    return '';
-                }
-            })
-            .filter(Boolean)
-            .join('\n');
-    } catch (err) {
-        console.error('[Memory Enhancement] getTablePromptByPiece error:', err);
-        return '';
-    }
+		return sheets
+			.map((sheet, index) => {
+				try {
+					return sheet.getTableText(index, customParts, piece);
+				} catch (e) {
+					console.warn('[Memory Enhancement] getTableText failed for sheet', sheet?.name, e);
+					return '';
+				}
+			})
+			.filter(Boolean)
+			.join('\n');
+	} catch (err) {
+		console.error('[Memory Enhancement] getTablePromptByPiece error:', err);
+		return '';
+	}
 }
 
 /**
- * 解析表格编辑函数
- */
+	* 解析表格编辑函数
+	*/
 function handleTableEditTag(matches) {
-    const functionRegex = /(updateRow|insertRow|deleteRow)\(/g;
-    let A = [];
-    let match;
-    let positions = [];
-    matches.forEach(input => {
-        while ((match = functionRegex.exec(input)) !== null) {
-            positions.push({
-                index: match.index,
-                name: match[1].replace("Row", "")
-            });
-        }
-        for (let i = 0; i < positions.length; i++) {
-            const start = positions[i].index;
-            const end = i + 1 < positions.length ? positions[i + 1].index : input.length;
-            const fullCall = input.slice(start, end);
-            const lastParenIndex = fullCall.lastIndexOf(")");
-            if (lastParenIndex !== -1) {
-                const sliced = fullCall.slice(0, lastParenIndex);
-                const argsPart = sliced.slice(sliced.indexOf("(") + 1);
-                const args = argsPart.match(/("[^"]*"|\{.*\}|[0-9]+)/g)?.map(s => s.trim());
-                if (!args) continue;
-                A.push({
-                    type: positions[i].name,
-                    param: args,
-                    index: positions[i].index,
-                    length: end - start
-                });
-            }
-        }
-    });
-    return A;
+	const functionRegex = /(updateRow|insertRow|deleteRow)\(/g;
+	let A = [];
+	let match;
+	let positions = [];
+	matches.forEach(input => {
+		while ((match = functionRegex.exec(input)) !== null) {
+			positions.push({
+				index: match.index,
+				name: match[1].replace("Row", "")
+			});
+		}
+		for (let i = 0; i < positions.length; i++) {
+			const start = positions[i].index;
+			const end = i + 1 < positions.length ? positions[i + 1].index : input.length;
+			const fullCall = input.slice(start, end);
+			const lastParenIndex = fullCall.lastIndexOf(")");
+			if (lastParenIndex !== -1) {
+				const sliced = fullCall.slice(0, lastParenIndex);
+				const argsPart = sliced.slice(sliced.indexOf("(") + 1);
+				const args = argsPart.match(/("[^"]*"|\{.*\}|[0-9]+)/g)?.map(s => s.trim());
+				if (!args) continue;
+				A.push({
+					type: positions[i].name,
+					param: args,
+					index: positions[i].index,
+					length: end - start
+				});
+			}
+		}
+	});
+	return A;
 }
 
 function isTableEditStrChanged(chat, matches) {
-    if (chat.tableEditMatches != null && chat.tableEditMatches.join('') === matches.join('')) {
-        return false;
-    }
-    chat.tableEditMatches = matches;
-    return true;
+	if (chat.tableEditMatches != null && chat.tableEditMatches.join('') === matches.join('')) {
+		return false;
+	}
+	chat.tableEditMatches = matches;
+	return true;
 }
 
 export function handleEditStrInMessage(chat, mesIndex = -1, ignoreCheck = false) {
-    parseTableEditTag(chat, mesIndex, ignoreCheck);
-    updateSystemMessageTableStatus();
+	parseTableEditTag(chat, mesIndex, ignoreCheck);
+	updateSystemMessageTableStatus();
 }
 
 export function parseTableEditTag(piece, mesIndex = -1, ignoreCheck = false) {
-    const { matches } = getTableEditTag(piece.mes);
-    if (!ignoreCheck && !isTableEditStrChanged(piece, matches)) return false;
-    const tableEditActions = handleTableEditTag(matches);
-    tableEditActions.forEach((action, index) => tableEditActions[index].action = classifyParams(formatParams(action.param)));
-    const { piece: prePiece } = mesIndex === -1 ? BASE.getLastSheetsPiece(1) : BASE.getLastSheetsPiece(mesIndex - 1, 1000, false);
-    const sheets = BASE.hashSheetsToSheets(prePiece.hash_sheets).filter(sheet => sheet.enable);
-    for (const EditAction of sortActions(tableEditActions)) {
-        executeAction(EditAction, sheets);
-    }
-    sheets.forEach(sheet => sheet.save(piece, true));
-    replaceTableEditTag(piece, '...');
-    return true;
+	const { matches } = getTableEditTag(piece.mes);
+	if (!ignoreCheck && !isTableEditStrChanged(piece, matches)) return false;
+	const tableEditActions = handleTableEditTag(matches);
+	tableEditActions.forEach((action, index) => tableEditActions[index].action = classifyParams(formatParams(action.param)));
+	const { piece: prePiece } = mesIndex === -1 ? BASE.getLastSheetsPiece(1) : BASE.getLastSheetsPiece(mesIndex - 1, 1000, false);
+	const sheets = BASE.hashSheetsToSheets(prePiece.hash_sheets).filter(sheet => sheet.enable);
+	for (const EditAction of sortActions(tableEditActions)) {
+		executeAction(EditAction, sheets);
+	}
+	sheets.forEach(sheet => sheet.save(piece, true));
+	replaceTableEditTag(piece, '...');
+	return true;
 }
 
 export function executeTableEditActions(matches, referencePiece) {
-    const tableEditActions = handleTableEditTag(matches);
-    tableEditActions.forEach((action, index) => tableEditActions[index].action = classifyParams(formatParams(action.param)));
-    const sheets = BASE.getChatSheets().filter(sheet => sheet.enable);
-    if (!sheets || sheets.length === 0) {
-        console.error("executeTableEditActions: 未找到任何启用的表格实例");
-        return false;
-    }
-    for (const EditAction of sortActions(tableEditActions)) {
-        executeAction(EditAction, sheets);
-    }
-    const { piece: currentPiece } = USER.getChatPiece();
-    if (!currentPiece) {
-        console.error("executeTableEditActions: 无当前聊天片段，保存失败");
-        return false;
-    }
-    sheets.forEach(sheet => sheet.save(currentPiece, true));
-    return true;
+	const tableEditActions = handleTableEditTag(matches);
+	tableEditActions.forEach((action, index) => tableEditActions[index].action = classifyParams(formatParams(action.param)));
+	const sheets = BASE.getChatSheets().filter(sheet => sheet.enable);
+	if (!sheets || sheets.length === 0) {
+		console.error("executeTableEditActions: 未找到任何启用的表格实例");
+		return false;
+	}
+	for (const EditAction of sortActions(tableEditActions)) {
+		executeAction(EditAction, sheets);
+	}
+	const { piece: currentPiece } = USER.getChatPiece();
+	if (!currentPiece) {
+		console.error("executeTableEditActions: 无当前聊天片段，保存失败");
+		return false;
+	}
+	sheets.forEach(sheet => sheet.save(currentPiece, true));
+	return true;
 }
 
 function executeAction(EditAction, sheets) {
-    const action = EditAction.action;
-    const sheet = sheets[action.tableIndex];
-    if (!sheet) {
-        console.error("表格不存在", EditAction);
-        return -1;
-    }
-    if (action.data) {
-        action.data = fixUnescapedSingleQuotes(action.data);
-    }
-    switch (EditAction.type) {
-        case 'update': {
-            const rowIndex = action.rowIndex ? parseInt(action.rowIndex) : 0;
-            if (rowIndex >= sheet.getRowCount() - 1) return executeAction({ ...EditAction, type: 'insert' }, sheets);
-            if (!action?.data) return;
-            Object.entries(action.data).forEach(([key, value]) => {
-                const cell = sheet.findCellByPosition(rowIndex + 1, parseInt(key) + 1);
-                if (!cell) return -1;
-                cell.newAction(Cell.CellAction.editCell, { value }, false);
-            });
-            break;
-        }
-        case 'insert': {
-            const cell = sheet.findCellByPosition(sheet.getRowCount() - 1, 0);
-            if (!cell) return -1;
-            cell.newAction(Cell.CellAction.insertDownRow, {}, false);
-            const lastestRow = sheet.getRowCount() - 1;
-            const cells = sheet.getCellsByRowIndex(lastestRow);
-            if (!cells || !action.data) return;
-            cells.forEach((cell, index) => {
-                if (index === 0) return;
-                cell.data.value = action.data[index - 1];
-            });
-            break;
-        }
-        case 'delete': {
-            const deleteRow = parseInt(action.rowIndex) + 1;
-            const cell = sheet.findCellByPosition(deleteRow, 0);
-            if (!cell) return -1;
-            cell.newAction(Cell.CellAction.deleteSelfRow, {}, false);
-            break;
-        }
-    }
-    return 1;
+	const action = EditAction.action;
+	const sheet = sheets[action.tableIndex];
+	if (!sheet) {
+		console.error("表格不存在", EditAction);
+		return -1;
+	}
+	if (action.data) {
+		action.data = fixUnescapedSingleQuotes(action.data);
+	}
+	switch (EditAction.type) {
+		case 'update': {
+			const rowIndex = action.rowIndex ? parseInt(action.rowIndex) : 0;
+			if (rowIndex >= sheet.getRowCount() - 1) return executeAction({ ...EditAction, type: 'insert' }, sheets);
+			if (!action?.data) return;
+			Object.entries(action.data).forEach(([key, value]) => {
+				const cell = sheet.findCellByPosition(rowIndex + 1, parseInt(key) + 1);
+				if (!cell) return -1;
+				cell.newAction(Cell.CellAction.editCell, { value }, false);
+			});
+			break;
+		}
+		case 'insert': {
+			const cell = sheet.findCellByPosition(sheet.getRowCount() - 1, 0);
+			if (!cell) return -1;
+			cell.newAction(Cell.CellAction.insertDownRow, {}, false);
+			const lastestRow = sheet.getRowCount() - 1;
+			const cells = sheet.getCellsByRowIndex(lastestRow);
+			if (!cells || !action.data) return;
+			cells.forEach((cell, index) => {
+				if (index === 0) return;
+				cell.data.value = action.data[index - 1];
+			});
+			break;
+		}
+		case 'delete': {
+			const deleteRow = parseInt(action.rowIndex) + 1;
+			const cell = sheet.findCellByPosition(deleteRow, 0);
+			if (!cell) return -1;
+			cell.newAction(Cell.CellAction.deleteSelfRow, {}, false);
+			break;
+		}
+	}
+	return 1;
 }
 
 function sortActions(actions) {
-    const priority = { update: 0, insert: 1, delete: 2 };
-    return actions.sort((a, b) =>
-        (priority[a.type] === 2 && priority[b.type] === 2)
-            ? (b.action.rowIndex - a.action.rowIndex)
-            : (priority[a.type] - priority[b.type])
-    );
+	const priority = { update: 0, insert: 1, delete: 2 };
+	return actions.sort((a, b) =>
+		(priority[a.type] === 2 && priority[b.type] === 2)
+			? (b.action.rowIndex - a.action.rowIndex)
+			: (priority[a.type] - priority[b.type])
+	);
 }
 
 function formatParams(paramArray) {
-    return paramArray.map(item => {
-        const trimmed = item.trim();
-        if (!isNaN(trimmed) && trimmed !== "") return Number(trimmed);
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            const parsed = parseLooseDict(trimmed);
-            if (typeof parsed === 'object' && parsed !== null) {
-                Object.keys(parsed).forEach(key => {
-                    if (!/^\d+$/.test(key)) delete parsed[key];
-                });
-            }
-            return parsed;
-        }
-        return trimmed;
-    });
+	return paramArray.map(item => {
+		const trimmed = item.trim();
+		if (!isNaN(trimmed) && trimmed !== "") return Number(trimmed);
+		if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+			const parsed = parseLooseDict(trimmed);
+			if (typeof parsed === 'object' && parsed !== null) {
+				Object.keys(parsed).forEach(key => {
+					if (!/^\d+$/.test(key)) delete parsed[key];
+				});
+			}
+			return parsed;
+		}
+		return trimmed;
+	});
 }
 
 function classifyParams(param) {
-    const action = {};
-    for (const key in param) {
-        if (typeof param[key] === 'number') {
-            if (key === '0') action.tableIndex = param[key];
-            else if (key === '1') action.rowIndex = param[key];
-        } else if (typeof param[key] === 'object') {
-            action.data = param[key];
-        }
-    }
-    return action;
+	const action = {};
+	for (const key in param) {
+		if (typeof param[key] === 'number') {
+			if (key === '0') action.tableIndex = param[key];
+			else if (key === '1') action.rowIndex = param[key];
+		} else if (typeof param[key] === 'object') {
+			action.data = param[key];
+		}
+	}
+	return action;
 }
 
 export function getTableEditActionsStr() {
-    const tableEditActionsStr = DERIVED.any.tableEditActions
-        .filter(action => action.able && action.type !== 'Comment')
-        .map(tableEditAction => tableEditAction.format())
-        .join('\n');
-    return "\n<!--\n" + (tableEditActionsStr === '' ? '' : (tableEditActionsStr + '\n')) + '-->\n'
+	const tableEditActionsStr = DERIVED.any.tableEditActions
+		.filter(action => action.able && action.type !== 'Comment')
+		.map(tableEditAction => tableEditAction.format())
+		.join('\n');
+	return "\n<!--\n" + (tableEditActionsStr === '' ? '' : (tableEditActionsStr + '\n')) + '-->\n'
 }
 
 export function replaceTableEditTag(chat, newContent) {
-    if (/<tableedit>.*?<\/tableedit>/gs.test(chat.mes)) {
-        chat.mes = chat.mes.replace(/<tableedit>(.*?)<\/tableedit>/gs, `<tableedit>${newContent}</tableedit>`);
-    } else {
-        chat.mes += `\n<tableedit>${newContent}</tableedit>`;
-    }
-    if (chat.swipes != null && chat.swipe_id != null)
-        if (/<tableedit>.*?<\/tableedit>/gs.test(chat.swipes[chat.swipe_id])) {
-            chat.swipes[chat.swipe_id] = chat.swipes[chat.swipe_id].replace(/<tableedit>(.*?)<\/tableedit>/gs, `<tableedit>\n${newContent}\n</tableedit>`);
-        } else {
-            chat.swipes[chat.swipe_id] += `\n<tableedit>${newContent}</tableedit>`;
-        }
-    USER.getContext().saveChat();
+	if (/<tableedit>.*?<\/tableedit>/gs.test(chat.mes)) {
+		chat.mes = chat.mes.replace(/<tableedit>(.*?)<\/tableedit>/gs, `<tableedit>${newContent}</tableedit>`);
+	} else {
+		chat.mes += `\n<tableedit>${newContent}</tableedit>`;
+	}
+	if (chat.swipes != null && chat.swipe_id != null)
+		if (/<tableedit>.*?<\/tableedit>/gs.test(chat.swipes[chat.swipe_id])) {
+			chat.swipes[chat.swipe_id] = chat.swipes[chat.swipe_id].replace(/<tableedit>(.*?)<\/tableedit>/gs, `<tableedit>\n${newContent}\n</tableedit>`);
+		} else {
+			chat.swipes[chat.swipe_id] += `\n<tableedit>${newContent}</tableedit>`;
+		}
+	USER.getContext().saveChat();
 }
 
 function getMesRole() {
-    switch (USER.tableBaseSetting.injection_mode) {
-        case 'deep_system': return 'system';
-        case 'deep_user': return 'user';
-        case 'deep_assistant': return 'assistant';
-    }
+	switch (USER.tableBaseSetting.injection_mode) {
+		case 'deep_system': return 'system';
+		case 'deep_user': return 'user';
+		case 'deep_assistant': return 'assistant';
+	}
 }
 
 /* -----------------------------------------------------------
-   RESTORED + ENHANCED PROMPT INJECTION
-   - Short-term memory window (short_term_memory)
-   - Critical thinking aggregation (critical_thinking_memory)
-   - Injection order: CT history -> thinking_template -> message_template
-   - UI messages remain intact
+			RESTORED + ENHANCED PROMPT INJECTION
+			- Short-term memory window (short_term_memory)
+			- Critical thinking aggregation (critical_thinking_memory)
+			- Injection order: CT history -> thinking_template -> message_template
+			- UI messages remain intact
 ----------------------------------------------------------- */
 
 function __collectLastCriticalThinkingSections(chatArr, count) {
-    if (!Array.isArray(chatArr) || count <= 0) return [];
-    const collected = [];
-    for (let i = chatArr.length - 1; i >= 0 && collected.length < count; i--) {
-        const c = chatArr[i];
-        if (!c || c.is_user) continue;
-        const body = typeof c.content === 'string'
-            ? c.content
-            : (typeof c.mes === 'string' ? c.mes : '');
-        if (!body) continue;
-        const matches = body.match(/<criticalthinking>[\s\S]*?<\/criticalthinking>/gi);
-        if (matches) {
-            for (let j = matches.length - 1; j >= 0 && collected.length < count; j--) {
-                collected.push(matches[j]);
-            }
-        }
-    }
-    return collected.reverse();
+	if (!Array.isArray(chatArr) || count <= 0) return [];
+	const collected = [];
+	for (let i = chatArr.length - 1; i >= 0 && collected.length < count; i--) {
+		const c = chatArr[i];
+		if (!c || c.is_user) continue;
+		const body = typeof c.content === 'string'
+			? c.content
+			: (typeof c.mes === 'string' ? c.mes : '');
+		if (!body) continue;
+		const matches = body.match(/<criticalthinking>[\s\S]*?<\/criticalthinking>/gi);
+		if (matches) {
+			for (let j = matches.length - 1; j >= 0 && collected.length < count; j--) {
+				collected.push(matches[j]);
+			}
+		}
+	}
+	return collected.reverse();
 }
 
 function __hasAnyPriorUserMessage(idx) {
-    try {
-        const chat = USER.getContext()?.chat || [];
-        for (let i = 0; i < idx; i++) {
-            if (chat[i]?.is_user === true) return true;
-        }
-    } catch { }
-    return false;
+	try {
+		const chat = USER.getContext()?.chat || [];
+		for (let i = 0; i < idx; i++) {
+			if (chat[i]?.is_user === true) return true;
+		}
+	} catch { }
+	return false;
 }
 
 
 // 3) Prevent re-entrancy and duplicate arming in onMessageReceived
 async function onMessageReceived(chat_id) {
-    if (USER.tableBaseSetting.isExtensionAble === false) return;
+	if (USER.tableBaseSetting.isExtensionAble === false) return;
 
-    const idx = __normalizeMessageIndex(chat_id);
-    if (!Number.isFinite(idx) || idx < 0) return;
+	const idx = __normalizeMessageIndex(chat_id);
+	if (!Number.isFinite(idx) || idx < 0) return;
 
-    try {
-        if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
-            await window.ST_RAG.vectorizeMessageByIndex(idx);
-        }
-    } catch (e) {
-        console.warn('[RAG] vectorize on assistant message failed:', e);
-    }
+	try {
+		if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
+			await window.ST_RAG.vectorizeMessageByIndex(idx);
+		}
+	} catch (e) {
+		console.warn('[RAG] vectorize on assistant message failed:', e);
+	}
 
-    const msg = USER.getContext().chat[idx];
-    if (!msg || msg.is_user === true || typeof msg.mes !== 'string') {
-        updateSheetsView();
-        return;
-    }
+	const msg = USER.getContext().chat[idx];
+	if (!msg || msg.is_user === true || typeof msg.mes !== 'string') {
+		updateSheetsView();
+		return;
+	}
 
-    const st = window.__stm_ms_state;
-    const assistantContent = msg.mes;
+	const st = window.__stm_ms_state;
+	const assistantContent = msg.mes;
 
-    const S = USER.tableBaseSetting || {};
-    const enableMain = S.enable_main_stage !== false;
-    if (!enableMain) {
-        try {
-            handleEditStrInMessage(msg, idx, true);
-            console.log("tableedit applied");
-        }
-        catch (e) {
-            console.warn('table edit parse failed:', e);
-        }
+	const S = USER.tableBaseSetting || {};
+	const enableMain = S.enable_main_stage !== false;
+	if (!enableMain) {
+		try {
+			handleEditStrInMessage(msg, idx, true);
+			console.log("tableedit applied");
+		}
+		catch (e) {
+			console.warn('table edit parse failed:', e);
+		}
 
-        updateSheetsView();
-        return;
-    }
-    else {
-        if (!st.pendingMultiStage || !__hasAnyPriorUserMessage(idx)) {
-            updateSheetsView();
-            return;
-        }
-        // Ensure mainTableEditPrompt is appended to the last assistant message in stmBase
-        if (st.inProgress) return;
+		updateSheetsView();
+		return;
+	}
+	else {
+		if (!st.pendingMultiStage || !__hasAnyPriorUserMessage(idx)) {
+			updateSheetsView();
+			return;
+		}
+		// Ensure mainTableEditPrompt is appended to the last assistant message in stmBase
+		if (st.inProgress) return;
 
-        try {
-            st.inProgress = true;
-            await __runPostDefaultMultiStage(st.pendingMultiStage.stmBase, assistantContent, idx);
-        } catch (e) {
-            console.warn('[PostMultiStage] failed:', e);
-        } finally {
-            st.inProgress = false;
-            applyShortTermMemoryWindow(); // ensure STM window applied after multi-stage
-        }
-    }
-    // NEW: guard against re-entrancy caused by our own CHARACTER_MESSAGE_RENDERED emissions
-    return;
+		try {
+			st.inProgress = true;
+			await __runPostDefaultMultiStage(st.pendingMultiStage.stmBase, assistantContent, idx);
+		} catch (e) {
+			console.warn('[PostMultiStage] failed:', e);
+		} finally {
+			st.inProgress = false;
+			applyShortTermMemoryWindow(); // ensure STM window applied after multi-stage
+		}
+	}
+	// NEW: guard against re-entrancy caused by our own CHARACTER_MESSAGE_RENDERED emissions
+	return;
 }
 
 
@@ -1640,397 +1643,397 @@ async function onMessageReceived(chat_id) {
 // Multi-stage now receives the full, already-injected "raw prompt" (stmBase).
 // REWRITE onChatCompletionPromptReady: inject thinking only, arm post-default multi-stage, do NOT cancel default LLM
 async function onChatCompletionPromptReady(eventData) {
-    try {
-        // Ignore prompt-ready events produced by our own internal stage calls
-        if (__stm_isInternalStageCall()) return;
+	try {
+		// Ignore prompt-ready events produced by our own internal stage calls
+		if (__stm_isInternalStageCall()) return;
 
-        if (eventData.dryRun === true ||
-            USER.tableBaseSetting.isExtensionAble === false ||
-            USER.tableBaseSetting.isAiReadTable === false ||
-            USER.tableBaseSetting.injection_mode === "injection_off") {
-            return;
-        }
+		if (eventData.dryRun === true ||
+			USER.tableBaseSetting.isExtensionAble === false ||
+			USER.tableBaseSetting.isAiReadTable === false ||
+			USER.tableBaseSetting.injection_mode === "injection_off") {
+			return;
+		}
 
-        // RAG vectorize latest user (best effort)
-        try {
-            if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
-                const chatArr = USER.getContext()?.chat || [];
-                const lastIdx = chatArr.length - 1;
-                if (lastIdx >= 0) await window.ST_RAG.vectorizeMessageByIndex(lastIdx);
-            }
-        } catch (e) { console.warn('[RAG] vectorize on prompt-ready failed:', e); }
+		// RAG vectorize latest user (best effort)
+		try {
+			if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
+				const chatArr = USER.getContext()?.chat || [];
+				const lastIdx = chatArr.length - 1;
+				if (lastIdx >= 0) await window.ST_RAG.vectorizeMessageByIndex(lastIdx);
+			}
+		} catch (e) { console.warn('[RAG] vectorize on prompt-ready failed:', e); }
 
-        // Build decoupled stage payloads:
-        // - memoryPrompt => injected into default prompt path (thus present in stmBase for every stage)
-        // - mainTableEditPrompt => appended only in MAIN stage prompt
-        const stagePayload = await initTableDataWithRag(eventData);
-        const promptContent = stagePayload?.memoryPrompt || '';
-        const mainTableEditPrompt = stagePayload?.mainTableEditPrompt || '';
-        __applyMemoryInjection(eventData, promptContent);
-        // NEW: prepare stmBase (before thinking sanitizes chat) and arm pendingMultiStage here (once)
-        let stmBaseA = __promptCopy(eventData.chat);
-        const S = USER.tableBaseSetting || {};
-        const enableMain = S.enable_main_stage !== false;
-        if (enableMain) {
-            stmBaseA.forEach(m => {
-                if (typeof m.content === 'string') m.content = `<previousmessage>\n${m.content}\n</previousmessage>`;
-            });
-            let lastUserIdx = -1;
-            for (let i = eventData.chat.length - 1; i >= 0; i--) {
-                if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; break; }
-            }
-            if (lastUserIdx !== -1) {
-                let lastContent = eventData.chat[lastUserIdx].content.replace(/<previousmessage>/gi, '').replace(/<\/previousmessage>/gi, '');
-                lastContent = `<lastusermessage>\n${lastContent}\n</lastusermessage>`;
-                stmBaseA[lastUserIdx].content = lastContent;
-            }
-            let stmBase2 = __stripTagBlocksFromText(flattenChat(stmBaseA), __STAGE_INSTRUCTION_TAGS).trim();
-            let stmBase = __stripTagBlocksFromText(stmBase2, __TP_INSTRUCTION_TAGS).trim();
-            window.__stm_ms_state.pendingMultiStage = { stmBase, mainTableEditPrompt, ts: Date.now() };
-        }
-        let { userName, charName } = getCurrentChatNames();
+		// Build decoupled stage payloads:
+		// - memoryPrompt => injected into default prompt path (thus present in stmBase for every stage)
+		// - mainTableEditPrompt => appended only in MAIN stage prompt
+		const stagePayload = await initTableDataWithRag(eventData);
+		const promptContent = stagePayload?.memoryPrompt || '';
+		const mainTableEditPrompt = stagePayload?.mainTableEditPrompt || '';
+		__applyMemoryInjection(eventData, promptContent);
+		// NEW: prepare stmBase (before thinking sanitizes chat) and arm pendingMultiStage here (once)
+		let stmBaseA = __promptCopy(eventData.chat);
+		const S = USER.tableBaseSetting || {};
+		const enableMain = S.enable_main_stage !== false;
+		if (enableMain) {
+			stmBaseA.forEach(m => {
+				if (typeof m.content === 'string') m.content = `<previousmessage>\n${m.content}\n</previousmessage>`;
+			});
+			let lastUserIdx = -1;
+			for (let i = eventData.chat.length - 1; i >= 0; i--) {
+				if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; break; }
+			}
+			if (lastUserIdx !== -1) {
+				let lastContent = eventData.chat[lastUserIdx].content.replace(/<previousmessage>/gi, '').replace(/<\/previousmessage>/gi, '');
+				lastContent = `<lastusermessage>\n${lastContent}\n</lastusermessage>`;
+				stmBaseA[lastUserIdx].content = lastContent;
+			}
+			let stmBase2 = __stripTagBlocksFromText(flattenChat(stmBaseA), __STAGE_INSTRUCTION_TAGS).trim();
+			let stmBase = __stripTagBlocksFromText(stmBase2, __TP_INSTRUCTION_TAGS).trim();
+			window.__stm_ms_state.pendingMultiStage = { stmBase, mainTableEditPrompt, ts: Date.now() };
+		}
+		let { userName, charName } = getCurrentChatNames();
 
-        if (userName.trim().length > 0) {
-            globalNames.userName = userName;
-        }
-        if (charName.trim().length > 0) {
-            globalNames.charName = charName;
-        }
+		if (userName.trim().length > 0) {
+			globalNames.userName = userName;
+		}
+		if (charName.trim().length > 0) {
+			globalNames.charName = charName;
+		}
 
-        // Inject THINKING into outgoing chat for default LLM
-        __applyThinkingInjection(eventData);
+		// Inject THINKING into outgoing chat for default LLM
+		__applyThinkingInjection(eventData);
 
-        // Sheets will be updated after post-default multi-stage completes
-        updateSheetsView();
-    } catch (error) {
-        EDITOR.error(`记忆插件：表格数据注入失败\n原因：`, error.message, error);
-    }
-    console.log("STM thinking injected; default call continues; post-default multistage armed (if enabled).", eventData.chat);
+		// Sheets will be updated after post-default multi-stage completes
+		updateSheetsView();
+	} catch (error) {
+		EDITOR.error(`记忆插件：表格数据注入失败\n原因：`, error.message, error);
+	}
+	console.log("STM thinking injected; default call continues; post-default multistage armed (if enabled).", eventData.chat);
 }
 
 
 /**
- * 宏获取提示词
- */
+	* 宏获取提示词
+	*/
 function getMacroPrompt() {
-    try {
-        if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiReadTable === false) return "";
-        if (USER.tableBaseSetting.step_by_step === true) {
-            const promptContent = replaceUserTag(getTablePrompt(undefined, true));
-            return `以下是通过表格记录的当前场景信息以及历史记录信息，你需要以此为参考进行思考：\n${promptContent}`;
-        }
-        return initTableData();
-    } catch (error) {
-        EDITOR.error(`记忆插件：宏提示词注入失败\n原因：`, error.message, error);
-        return "";
-    }
+	try {
+		if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiReadTable === false) return "";
+		if (USER.tableBaseSetting.step_by_step === true) {
+			const promptContent = replaceUserTag(getTablePrompt(undefined, true));
+			return `以下是通过表格记录的当前场景信息以及历史记录信息，你需要以此为参考进行思考：\n${promptContent}`;
+		}
+		return initTableData();
+	} catch (error) {
+		EDITOR.error(`记忆插件：宏提示词注入失败\n原因：`, error.message, error);
+		return "";
+	}
 }
 
 /**
- * 宏获取表格数据
- */
+	* 宏获取表格数据
+	*/
 function getMacroTablePrompt() {
-    try {
-        if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiReadTable === false) return "";
-        if (USER.tableBaseSetting.step_by_step === true) {
-            return replaceUserTag(getTablePrompt(undefined, true));
-        }
-        return replaceUserTag(getTablePrompt());
-    } catch (error) {
-        EDITOR.error(`记忆插件：宏表格提示词注入失败\n原因：`, error.message, error);
-        return "";
-    }
+	try {
+		if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiReadTable === false) return "";
+		if (USER.tableBaseSetting.step_by_step === true) {
+			return replaceUserTag(getTablePrompt(undefined, true));
+		}
+		return replaceUserTag(getTablePrompt());
+	} catch (error) {
+		EDITOR.error(`记忆插件：宏表格提示词注入失败\n原因：`, error.message, error);
+		return "";
+	}
 }
 
 export function getTableEditTag(mes) {
-    const regex = /<tableedit>(.*?)<\/tableedit>/gs;
-    const matches = [];
-    let match;
-    while ((match = regex.exec(mes)) !== null) {
-        matches.push(match[1]);
-    }
-    return { matches };
+	const regex = /<tableedit>(.*?)<\/tableedit>/gs;
+	const matches = [];
+	let match;
+	while ((match = regex.exec(mes)) !== null) {
+		matches.push(match[1]);
+	}
+	return { matches };
 }
 
 const __applyNameMacros = (s) => {
-    return s
-        .replace(/{{user}}/gi, globalNames.userName)
-        .replace(/{{char}}/gi, globalNames.charName);
+	return s
+		.replace(/{{user}}/gi, globalNames.userName)
+		.replace(/{{char}}/gi, globalNames.charName);
 };
 // PATCH: enhance thinking data to support multi previous critical thinking sections (CRM setting)
 function initThinkingData(eventData) {
-    try {
-        const S = USER.tableBaseSetting || {};
-        const enableThinking = S.enable_thinking_stage !== false;
-        let thinkingTpl = enableThinking ? (S.thinking_template || '').trim() : '';
-        // Critical thinking memory (CRM) count
-        const crmCount = parseInt(
-            USER.tableBaseSetting?.critical_thinking_memory ??
-            $('#dataTable_critical_thinking_memory').val() ??
-            '0',
-            10
-        ) || 0;
+	try {
+		const S = USER.tableBaseSetting || {};
+		const enableThinking = S.enable_thinking_stage !== false;
+		let thinkingTpl = enableThinking ? (S.thinking_template || '').trim() : '';
+		// Critical thinking memory (CRM) count
+		const crmCount = parseInt(
+			USER.tableBaseSetting?.critical_thinking_memory ??
+			$('#dataTable_critical_thinking_memory').val() ??
+			'0',
+			10
+		) || 0;
 
-        // Collect last N critical thinking sections from full context (even if hidden)
-        let previousCombined = '';
-        if (crmCount > 0) {
-            const fullChat = USER.getContext()?.chat || [];
-            const sections = __collectLastCriticalThinkingSections(fullChat, crmCount);
-            previousCombined = sections.join('\n');
-        }
-        if (thinkingTpl) {
-            let thinkingPrompt = [
-                __wrapInstructionTag('previousthoughts', previousCombined || '(none)'),
-                thinkingTpl
-            ].filter(Boolean).join('\n\n');
-            thinkingTpl = __applyNameMacros(thinkingPrompt);
-        }
-        return thinkingTpl;
-    } catch (error) {
-        EDITOR.error('记忆插件：思考提示词注入失败\n原因：', error.message, error);
-        return '';
-    }
+		// Collect last N critical thinking sections from full context (even if hidden)
+		let previousCombined = '';
+		if (crmCount > 0) {
+			const fullChat = USER.getContext()?.chat || [];
+			const sections = __collectLastCriticalThinkingSections(fullChat, crmCount);
+			previousCombined = sections.join('\n');
+		}
+		if (thinkingTpl) {
+			let thinkingPrompt = [
+				__wrapInstructionTag('previousthoughts', previousCombined || '(none)'),
+				thinkingTpl
+			].filter(Boolean).join('\n\n');
+			thinkingTpl = __applyNameMacros(thinkingPrompt);
+		}
+		return thinkingTpl;
+	} catch (error) {
+		EDITOR.error('记忆插件：思考提示词注入失败\n原因：', error.message, error);
+		return '';
+	}
 }
 
 async function onMessageEdited(this_edit_mes_id) {
-    // Keep the RAG store in sync for both user and assistant edits
-    try {
-        if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
-            window.ST_RAG.purgeMessageEmbeddings(this_edit_mes_id);
-            await window.ST_RAG.vectorizeMessageByIndex(this_edit_mes_id);
-        }
-    } catch (e) {
-        console.warn('[RAG] sync on MESSAGE_EDITED failed:', e);
-    }
+	// Keep the RAG store in sync for both user and assistant edits
+	try {
+		if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
+			window.ST_RAG.purgeMessageEmbeddings(this_edit_mes_id);
+			await window.ST_RAG.vectorizeMessageByIndex(this_edit_mes_id);
+		}
+	} catch (e) {
+		console.warn('[RAG] sync on MESSAGE_EDITED failed:', e);
+	}
 
-    if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.step_by_step === true) return;
-    const chat = USER.getContext().chat[this_edit_mes_id];
-    if (chat.is_user === true || USER.tableBaseSetting.isAiWriteTable === false) return;
-    try {
-        handleEditStrInMessage(chat, parseInt(this_edit_mes_id));
-    } catch (error) {
-        EDITOR.error("记忆插件：表格编辑失败\n原因：", error.message, error);
-    }
-    updateSheetsView();
+	if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.step_by_step === true) return;
+	const chat = USER.getContext().chat[this_edit_mes_id];
+	if (chat.is_user === true || USER.tableBaseSetting.isAiWriteTable === false) return;
+	try {
+		handleEditStrInMessage(chat, parseInt(this_edit_mes_id));
+	} catch (error) {
+		EDITOR.error("记忆插件：表格编辑失败\n原因：", error.message, error);
+	}
+	updateSheetsView();
 }
 
 /**
- * 解析 {{GET::...}} 宏
- */
+	* 解析 {{GET::...}} 宏
+	*/
 function resolveTableMacros(text) {
-    if (typeof text !== 'string' || !text.includes('{{GET::')) return text;
-    return text.replace(/{{GET::\s*([^:]+?)\s*:\s*([A-Z]+\d+)\s*}}/g, (match, tableName, cellAddress) => {
-        const sheets = BASE.getChatSheets();
-        const targetTable = sheets.find(t => t.name.trim() === tableName.trim());
-        if (!targetTable) return `<span style="color: red">[GET: 未找到表格 "${tableName}"]</span>`;
-        try {
-            const cell = targetTable.getCellFromAddress(cellAddress);
-            const cellValue = cell ? cell.data.value : undefined;
-            return cellValue !== undefined ? cellValue : `<span style="color: orange">[GET: 在 "${tableName}" 中未找到单元格 "${cellAddress}"]</span>`;
-        } catch {
-            return `<span style="color: red">[GET: 处理时出错]</span>`;
-        }
-    });
+	if (typeof text !== 'string' || !text.includes('{{GET::')) return text;
+	return text.replace(/{{GET::\s*([^:]+?)\s*:\s*([A-Z]+\d+)\s*}}/g, (match, tableName, cellAddress) => {
+		const sheets = BASE.getChatSheets();
+		const targetTable = sheets.find(t => t.name.trim() === tableName.trim());
+		if (!targetTable) return `<span style="color: red">[GET: 未找到表格 "${tableName}"]</span>`;
+		try {
+			const cell = targetTable.getCellFromAddress(cellAddress);
+			const cellValue = cell ? cell.data.value : undefined;
+			return cellValue !== undefined ? cellValue : `<span style="color: orange">[GET: 在 "${tableName}" 中未找到单元格 "${cellAddress}"]</span>`;
+		} catch {
+			return `<span style="color: red">[GET: 处理时出错]</span>`;
+		}
+	});
 }
 
 async function onChatChanged() {
-    try {
-        updateSheetsView();
-        document.querySelectorAll('.mes_text').forEach(mes => {
-            if (mes.dataset.macroProcessed) return;
-            const originalHtml = mes.innerHTML;
-            const newHtml = resolveTableMacros(originalHtml);
-            if (originalHtml !== newHtml) {
-                mes.innerHTML = newHtml;
-                mes.dataset.macroProcessed = true;
-            }
-        });
+	try {
+		updateSheetsView();
+		document.querySelectorAll('.mes_text').forEach(mes => {
+			if (mes.dataset.macroProcessed) return;
+			const originalHtml = mes.innerHTML;
+			const newHtml = resolveTableMacros(originalHtml);
+			if (originalHtml !== newHtml) {
+				mes.innerHTML = newHtml;
+				mes.dataset.macroProcessed = true;
+			}
+		});
 
-        // RAG: opportunistically vectorize newest message (covers user-only additions)
-        if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
-            const chat = USER.getContext()?.chat || [];
-            const lastIdx = chat.length - 1;
-            if (lastIdx >= 0) {
-                await window.ST_RAG.vectorizeMessageByIndex(lastIdx);
-            }
-        }
-    } catch (error) {
-        EDITOR.error("记忆插件：处理聊天变更失败\n原因：", error.message, error);
-    }
+		// RAG: opportunistically vectorize newest message (covers user-only additions)
+		if (USER.tableBaseSetting.enable_rag && window.ST_RAG?.vectorizeMessageByIndex) {
+			const chat = USER.getContext()?.chat || [];
+			const lastIdx = chat.length - 1;
+			if (lastIdx >= 0) {
+				await window.ST_RAG.vectorizeMessageByIndex(lastIdx);
+			}
+		}
+	} catch (error) {
+		EDITOR.error("记忆插件：处理聊天变更失败\n原因：", error.message, error);
+	}
 }
 
 async function onMessageSwiped(chat_id) {
-    // RAG: purge and revectorize for the swiped assistant message
-    try {
-        if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
-            window.ST_RAG.purgeMessageEmbeddings(chat_id);
-            await window.ST_RAG.vectorizeMessageByIndex(chat_id);
-        }
-    } catch (e) {
-        console.warn('[RAG] sync on MESSAGE_SWIPED failed:', e);
-    }
+	// RAG: purge and revectorize for the swiped assistant message
+	try {
+		if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
+			window.ST_RAG.purgeMessageEmbeddings(chat_id);
+			await window.ST_RAG.vectorizeMessageByIndex(chat_id);
+		}
+	} catch (e) {
+		console.warn('[RAG] sync on MESSAGE_SWIPED failed:', e);
+	}
 
-    if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiWriteTable === false) return;
-    const chat = USER.getContext().chat[chat_id];
-    if (!chat.swipe_info[chat.swipe_id]) return;
-    try {
-        handleEditStrInMessage(chat);
-    } catch (error) {
-        EDITOR.error("记忆插件：swipe切换失败\n原因：", error.message, error);
-    }
+	if (USER.tableBaseSetting.isExtensionAble === false || USER.tableBaseSetting.isAiWriteTable === false) return;
+	const chat = USER.getContext().chat[chat_id];
+	if (!chat.swipe_info[chat.swipe_id]) return;
+	try {
+		handleEditStrInMessage(chat);
+	} catch (error) {
+		EDITOR.error("记忆插件：swipe切换失败\n原因：", error.message, error);
+	}
 
-    updateSheetsView();
+	updateSheetsView();
 }
 
 /**
- * 删除消息事件
- */
+	* 删除消息事件
+	*/
 async function onMessageDeleted(chat_id) {
-    // RAG: purge embeddings for deleted message and shift indices after it
-    try {
-        if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
-            window.ST_RAG.purgeMessageEmbeddings(chat_id);
-            window.ST_RAG.adjustIndicesAfterDeletion(chat_id);
-        }
-    } catch (e) {
-        console.warn('[RAG] sync on MESSAGE_DELETED failed:', e);
-    }
+	// RAG: purge embeddings for deleted message and shift indices after it
+	try {
+		if (USER.tableBaseSetting.enable_rag && window.ST_RAG) {
+			window.ST_RAG.purgeMessageEmbeddings(chat_id);
+			window.ST_RAG.adjustIndicesAfterDeletion(chat_id);
+		}
+	} catch (e) {
+		console.warn('[RAG] sync on MESSAGE_DELETED failed:', e);
+	}
 
-    // Keep previous behavior
-    await onChatChanged();
+	// Keep previous behavior
+	await onChatChanged();
 
-    // NEW: recompute the latest long term summary from remaining messages
-    try { __recomputeLatestSummaryFromChat(); } catch (e) {
-        console.warn('[LongTermSummary] recompute on delete failed:', e);
-    }
+	// NEW: recompute the latest long term summary from remaining messages
+	try { __recomputeLatestSummaryFromChat(); } catch (e) {
+		console.warn('[LongTermSummary] recompute on delete failed:', e);
+	}
 }
 
 /**
- * 撤回表格
- */
+	* 撤回表格
+	*/
 export async function undoSheets(deep) {
-    const { piece, deep: findDeep } = BASE.getLastSheetsPiece(deep);
-    if (findDeep === -1) return;
-    handleEditStrInMessage(piece, findDeep, true);
-    updateSheetsView();
+	const { piece, deep: findDeep } = BASE.getLastSheetsPiece(deep);
+	if (findDeep === -1) return;
+	handleEditStrInMessage(piece, findDeep, true);
+	updateSheetsView();
 }
 
 /**
- * 更新表格视图
- */
+	* 更新表格视图
+	*/
 async function updateSheetsView(mesId) {
-    try {
-        console.log("========================================\n更新表格视图");
-        refreshTempView(true);
-        console.log("========================================\n更新表格内容视图");
-        BASE.refreshContextView(mesId);
-        updateSystemMessageTableStatus();
-    } catch (error) {
-        EDITOR.error("记忆插件：更新表格视图失败\n原因：", error.message, error);
-    }
+	try {
+		console.log("========================================\n更新表格视图");
+		refreshTempView(true);
+		console.log("========================================\n更新表格内容视图");
+		BASE.refreshContextView(mesId);
+		updateSystemMessageTableStatus();
+	} catch (error) {
+		EDITOR.error("记忆插件：更新表格视图失败\n原因：", error.message, error);
+	}
 }
 
 export function openDrawer() {
-    const drawer = $('#table_database_settings_drawer .drawer-toggle');
-    if (isDrawerNewVersion()) {
-        applicationFunctionManager.doNavbarIconClick.call(drawer);
-    } else {
-        return openAppHeaderTableDrawer();
-    }
+	const drawer = $('#table_database_settings_drawer .drawer-toggle');
+	if (isDrawerNewVersion()) {
+		applicationFunctionManager.doNavbarIconClick.call(drawer);
+	} else {
+		return openAppHeaderTableDrawer();
+	}
 }
 
 export function isDrawerNewVersion() {
-    return !!applicationFunctionManager.doNavbarIconClick;
+	return !!applicationFunctionManager.doNavbarIconClick;
 }
 
 jQuery(async () => {
-    window.stMemoryEnhancement = {
-        ext_getAllTables,
-        ext_exportAllTablesAsJson,
-        VERSION,
-    };
+	window.stMemoryEnhancement = {
+		ext_getAllTables,
+		ext_exportAllTablesAsJson,
+		VERSION,
+	};
 
-    $('.extraMesButtons').append('<div title="查看表格" class="mes_button open_table_by_id">表格</div>');
+	$('.extraMesButtons').append('<div title="查看表格" class="mes_button open_table_by_id">表格</div>');
 
-    if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)) {
-        console.log("手机端");
-    } else {
-        console.log("电脑端");
-        initTest();
-    }
+	if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)) {
+		console.log("手机端");
+	} else {
+		console.log("电脑端");
+		initTest();
+	}
 
-    $('#translation_container').after(await SYSTEM.getTemplate('index'));
-    $('#extensions-settings-button').after(await SYSTEM.getTemplate('appHeaderTableDrawer'));
+	$('#translation_container').after(await SYSTEM.getTemplate('index'));
+	$('#extensions-settings-button').after(await SYSTEM.getTemplate('appHeaderTableDrawer'));
 
-    loadSettings();
+	loadSettings();
 
-    $(document).on('click', '.open_table_by_id', function () {
-        const messageId = parseInt($(this).closest('.mes').attr('mesid'));
-        if (USER.getContext().chat[messageId].is_user === true) {
-            toastr.warning('用户消息不支持表格编辑');
-            return;
-        }
-        BASE.refreshContextView(messageId);
-        openDrawer();
-    });
+	$(document).on('click', '.open_table_by_id', function () {
+		const messageId = parseInt($(this).closest('.mes').attr('mesid'));
+		if (USER.getContext().chat[messageId].is_user === true) {
+			toastr.warning('用户消息不支持表格编辑');
+			return;
+		}
+		BASE.refreshContextView(messageId);
+		openDrawer();
+	});
 
-    USER.getContext().registerMacro("tablePrompt", () => getMacroPrompt());
-    USER.getContext().registerMacro("tableData", () => getMacroTablePrompt());
-    USER.getContext().registerMacro("GET_ALL_TABLES_JSON", () => {
-        try {
-            const jsonData = ext_exportAllTablesAsJson();
-            return Object.keys(jsonData).length === 0 ? "{}" : JSON.stringify(jsonData);
-        } catch (error) {
-            EDITOR.error("导出所有表格数据时出错。", "", error);
-            return "{}";
-        }
-    });
+	USER.getContext().registerMacro("tablePrompt", () => getMacroPrompt());
+	USER.getContext().registerMacro("tableData", () => getMacroTablePrompt());
+	USER.getContext().registerMacro("GET_ALL_TABLES_JSON", () => {
+		try {
+			const jsonData = ext_exportAllTablesAsJson();
+			return Object.keys(jsonData).length === 0 ? "{}" : JSON.stringify(jsonData);
+		} catch (error) {
+			EDITOR.error("导出所有表格数据时出错。", "", error);
+			return "{}";
+		}
+	});
 
-    if (isDrawerNewVersion()) {
-        $('#table_database_settings_drawer .drawer-toggle').on('click', applicationFunctionManager.doNavbarIconClick);
-    } else {
-        $('#table_drawer_content').attr('data-slide-toggle', 'hidden').css('display', 'none');
-        $('#table_database_settings_drawer .drawer-toggle').on('click', openAppHeaderTableDrawer);
-    }
+	if (isDrawerNewVersion()) {
+		$('#table_database_settings_drawer .drawer-toggle').on('click', applicationFunctionManager.doNavbarIconClick);
+	} else {
+		$('#table_drawer_content').attr('data-slide-toggle', 'hidden').css('display', 'none');
+		$('#table_database_settings_drawer .drawer-toggle').on('click', openAppHeaderTableDrawer);
+	}
 
-    $(document).on('click', '.tableEditor_renderButton', function () {
-        openTableRendererPopup();
-    });
+	$(document).on('click', '.tableEditor_renderButton', function () {
+		openTableRendererPopup();
+	});
 
-    $(document).on('click', '#table_debug_log_button', function () {
-        openTableDebugLogPopup();
-    });
+	$(document).on('click', '#table_debug_log_button', function () {
+		openTableDebugLogPopup();
+	});
 
-    $(document).on('click', '.open_table_by_id', function () {
-        const messageId = $(this).closest('.mes').attr('mesid');
-        initRefreshTypeSelector();
-    });
+	$(document).on('click', '.open_table_by_id', function () {
+		const messageId = $(this).closest('.mes').attr('mesid');
+		initRefreshTypeSelector();
+	});
 
-    $(document).on('change', '.tableEditor_switch', function () {
-        let index = $(this).data('index');
-        const tableStructure = findTableStructureByIndex(index);
-        tableStructure.enable = $(this).prop('checked');
-    });
+	$(document).on('change', '.tableEditor_switch', function () {
+		let index = $(this).data('index');
+		const tableStructure = findTableStructureByIndex(index);
+		tableStructure.enable = $(this).prop('checked');
+	});
 
-    initAppHeaderTableDrawer().then();
-    functionToBeRegistered();
-    executeTranslation();
+	initAppHeaderTableDrawer().then();
+	functionToBeRegistered();
+	executeTranslation();
 
-    APP.eventSource.on(APP.event_types.CHARACTER_MESSAGE_RENDERED, onMessageReceived);
-    APP.eventSource.on(APP.event_types.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
-    APP.eventSource.on(APP.event_types.CHAT_CHANGED, onChatChanged);
-    APP.eventSource.on(APP.event_types.MESSAGE_EDITED, onMessageEdited);
-    APP.eventSource.on(APP.event_types.MESSAGE_SWIPED, onMessageSwiped);
-    // Replace generic handler with a specialized one for deletions
-    APP.eventSource.on(APP.event_types.MESSAGE_DELETED, onMessageDeleted);
+	APP.eventSource.on(APP.event_types.CHARACTER_MESSAGE_RENDERED, onMessageReceived);
+	APP.eventSource.on(APP.event_types.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
+	APP.eventSource.on(APP.event_types.CHAT_CHANGED, onChatChanged);
+	APP.eventSource.on(APP.event_types.MESSAGE_EDITED, onMessageEdited);
+	APP.eventSource.on(APP.event_types.MESSAGE_SWIPED, onMessageSwiped);
+	// Replace generic handler with a specialized one for deletions
+	APP.eventSource.on(APP.event_types.MESSAGE_DELETED, onMessageDeleted);
 
-    console.log("______________________记忆插件：加载完成______________________")
+	console.log("______________________记忆插件：加载完成______________________")
 });
 
 // Hook: after initial settings load & chat presence
 (async function __initShortTermMemoryWindowHook() {
-    // Defer until current event loop settles (ensures chat loaded)
-    setTimeout(() => applyShortTermMemoryWindow(), 0);
+	// Defer until current event loop settles (ensures chat loaded)
+	setTimeout(() => applyShortTermMemoryWindow(), 0);
 })();
 
 // Re-apply when chat structurally changes (new messages loaded / history switch)
@@ -2039,10 +2042,10 @@ APP?.eventSource?.on?.(APP.event_types.CHARACTER_MESSAGE_RENDERED, () => applySh
 
 // PATCH: dynamic listener for correct STm input id (dataTable_short_term_memory)
 $(document).on('change', '#dataTable_short_term_memory', function () {
-    const val = parseInt(this.value);
-    USER.tableBaseSetting.short_term_memory = isNaN(val) ? 0 : val;
-    USER.saveSettings && USER.saveSettings();
-    applyShortTermMemoryWindow(USER.tableBaseSetting.short_term_memory);
+	const val = parseInt(this.value);
+	USER.tableBaseSetting.short_term_memory = isNaN(val) ? 0 : val;
+	USER.saveSettings && USER.saveSettings();
+	applyShortTermMemoryWindow(USER.tableBaseSetting.short_term_memory);
 });
 
 // Optional: expose for debugging / console use
