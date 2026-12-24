@@ -2,11 +2,10 @@ import { APP, BASE, DERIVED, EDITOR, SYSTEM, USER } from './core/manager.js';
 import { openTableRendererPopup, updateSystemMessageTableStatus } from "./scripts/renderer/tablePushToChat.js";
 import { loadSettings } from "./scripts/settings/userExtensionSetting.js";
 import { openTableDebugLogPopup } from "./scripts/settings/devConsole.js";
-import { TableTwoStepSummary } from "./scripts/runtime/separateTableUpdate.js";
 import { initTest } from "./components/_fotTest.js";
 import { initAppHeaderTableDrawer, openAppHeaderTableDrawer } from "./scripts/renderer/appHeaderTableBaseDrawer.js";
 import { initRefreshTypeSelector } from './scripts/runtime/absoluteRefresh.js';
-import { refreshTempView, updateTableContainerPosition } from "./scripts/editor/tableTemplateEditView.js";
+import { refreshTempView } from "./scripts/editor/tableTemplateEditView.js";
 import { functionToBeRegistered } from "./services/debugs.js";
 import { parseLooseDict, replaceUserTag } from "./utils/stringUtil.js";
 import { executeTranslation } from "./services/translate.js";
@@ -26,33 +25,16 @@ console.log("______________________记忆插件：开始加载__________________
 
 const VERSION = '3.2.0'
 
-const editErrorInfo = {
-    forgotCommentTag: false,
-    functionNameError: false,
-};
 let globalNames = { userName: '<USER>', charName: '<CHAR>' };
 // Extend multi-stage state (add pendingMultiStage)
 window.__stm_ms_state = {
     inProgress: false,
-    consumed: false,
     controller: null,
     // NEW: data prepared at prompt-ready, consumed after default LLM finishes
     pendingMultiStage: null,
     // NEW: prevent recursive prompt-ready injection for internal stage calls
     internalCallDepth: 0,
- };
-
-function __stm_markConsumed() {
-    window.__stm_ms_state.inProgress = false;
-    window.__stm_ms_state.consumed = true;
-}
-
-function __stm_begin() {
-    window.__stm_ms_state.consumed = false;
-    window.__stm_ms_state.inProgress = true;
-    window.__stm_ms_state.controller = new AbortController();
-    return window.__stm_ms_state.controller;
-}
+};
 
 window.stMemoryEnhancement = window.stMemoryEnhancement || {};
 window.stMemoryEnhancement.cancelMultiStage = function(reason = 'user_cancel') {
@@ -64,10 +46,6 @@ window.stMemoryEnhancement.cancelMultiStage = function(reason = 'user_cancel') {
     }
 };
 
-// Hard suppression hook invoked from prompt ready
-function __stm_shouldSuppressDefaultLLM() {
-    return window.__stm_ms_state && window.__stm_ms_state.consumed === true;
-}
 function __stm_isInternalStageCall() {
         return Number(window.__stm_ms_state?.internalCallDepth || 0) > 0;
 }
@@ -95,13 +73,6 @@ function __normalizeMessageIndex(arg) {
         }
     }
     return -1;
-}
-// Helper: strip blocks we must not include in RAG text injection
-function __stripCriticalAndInfoBlocks(text) {
-    if (typeof text !== 'string' || !text) return '';
-    return text
-        .replace(/<criticalthinking>[\s\S]*?<\/criticalthinking>/gi, '')
-        .replace(/<infoblock>[\s\S]*?<\/infoblock>/gi, '');
 }
 // Place near other helpers
 function __sanitizeDeepSeekOutput(raw, stage /* 'narration' | 'thinking' | 'main' */) {
@@ -190,27 +161,6 @@ function __getLastUserMessageIndex() {
     return -1;
 }
 
-//function __recomputeLatestSummaryFromChat() {
-//    try {
-//        const branchId = __getActiveBranchId();
-//        const data = __getBranchData(branchId);
-//        const chat = USER.getContext()?.chat || [];
-//        for (let i = chat.length - 1; i >= 0; i--) {
-//            const m = chat[i];
-//            const s = m?.extra?.lt_summary;
-//            if (typeof s === 'string' && s.trim()) {
-//                data.summary = s;
-//                try { USER.getContext().saveChat?.(); } catch {}
-//                return;
-//            }
-//        }
-//        // nothing left carrying a summary
-//        data.summary = '';
-//        try { USER.getContext().saveChat?.(); } catch {}
-//    } catch (e) {
-//        console.warn('[LongTermSummary] recompute from chat failed:', e);
-//    }
-//}
 function __getBranchData(branchId) {
     const store = __getSummaryStore();
     store.branches[branchId] = store.branches[branchId] || { summary: '', history: [] };
@@ -309,11 +259,6 @@ function getLongTermSummary() {
     }
 }
 
-//function getLongTermSummary() {
-//    const branchId = __getActiveBranchId();
-//    return __getBranchData(branchId).summary || '';
-//}
-
 function updateLongTermSummary({ narration, thinking, main, summary, userMessage, assistantIndex }) {
     const branchId = __getActiveBranchId();
     const data = __getBranchData(branchId);
@@ -356,194 +301,6 @@ function updateLongTermSummary({ narration, thinking, main, summary, userMessage
     }
 
     try { USER.getContext().saveChat?.(); } catch { }
-}
-// NEW: High-level Lorebook engine caller (tries ST's native world-info builders first)
-async function __callLorebookEngine(queryText, S = {}) {
-    const opts = {
-        // Suggested toggles if the underlying API supports them
-        useActivation: true,
-        useNegative: true,
-        respectProfileSettings: true,
-        topK: Number.isFinite(S.lorebook_top_k) ? S.lorebook_top_k : undefined,
-        minScore: typeof S.lorebook_min_score === 'number' ? S.lorebook_min_score : undefined,
-    };
-
-    // Normalize various possible result shapes into a single string
-    const normalize = (res) => {
-        if (!res) return '';
-        if (typeof res === 'string') return res;
-        if (Array.isArray(res)) {
-            const parts = res
-                .map(e => (e?.content ?? e?.value ?? e?.text ?? '').toString().trim())
-                .filter(Boolean);
-            return parts.join('\n\n');
-        }
-        if (typeof res === 'object') {
-            if (typeof res.text === 'string') return res.text;
-            if (Array.isArray(res.entries)) return normalize(res.entries);
-            if (Array.isArray(res.items)) return normalize(res.items);
-        }
-        return '';
-    };
-
-    try {
-        // Preferred dedicated adapters
-        if (window.ST_LORE?.buildContextForText) {
-            const res = await window.ST_LORE.buildContextForText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-        if (window.ST_LORE?.collectForText) {
-            const res = await window.ST_LORE.collectForText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-
-        // Common SillyTavern world-info engines (names vary by build)
-        if (typeof window.applyWorldInfoForText === 'function') {
-            const res = await window.applyWorldInfoForText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-        if (typeof window.applyWorldInfoToPrompt === 'function') {
-            const res = await window.applyWorldInfoToPrompt(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-        if (window.worldInfo?.buildContextForText) {
-            const res = await window.worldInfo.buildContextForText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-        if (window.worldInfo?.applyToText) {
-            const res = await window.worldInfo.applyToText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-
-        // Historic helper that may already apply triggers in some builds
-        if (typeof window.getWorldInfoForText === 'function') {
-            const res = await window.getWorldInfoForText(queryText, opts);
-            const out = normalize(res);
-            if (out) return out;
-        }
-    } catch (e) {
-        console.warn('[Lorebook] Engine call failed:', e);
-    }
-
-    return '';
-}
-
-// Add near other helpers (e.g., after __buildPastEventsFromRag)
-// Replace existing __buildLorebookAppendix with this version to call ST's lorebook engine first
-async function __buildLorebookAppendix(eventData, baseText) {
-    try {
-        const S = USER.tableBaseSetting || {};
-        //if (S.enable_lorebook_stages !== true) return '';
-
-        // Choose query source
-        let queryText = '';
-        if ((S.lorebook_query_source || 'last_user') === 'stm') {
-            queryText = typeof baseText === 'string' ? baseText : '';
-        } else {
-            if (eventData && Array.isArray(eventData.chat)) {
-                for (let i = eventData.chat.length - 1; i >= 0; i--) {
-                    const m = eventData.chat[i];
-                    if (m?.role === 'user' && typeof m.content === 'string' && m.content.trim()) {
-                        queryText = m.content;
-                        break;
-                    }
-                }
-            }
-            if (!queryText) queryText = typeof baseText === 'string' ? baseText : '';
-        }
-        if (!queryText) return '';
-
-        const maxChars = Number.isFinite(S.lorebook_max_chars) ? S.lorebook_max_chars : 4000;
-
-        // 1) Try the native SillyTavern lorebook/world-info engine (applies triggers, negatives, chances, etc.)
-        const engineText = await __callLorebookEngine(queryText, S);
-        if (engineText) {
-            return engineText.length > maxChars ? engineText.slice(0, maxChars) : engineText;
-        }
-
-        // 2) Fallback: similarity searches (does NOT replicate full lorebook logic)
-        const minScore = (typeof S.lorebook_min_score === 'number') ? S.lorebook_min_score : 0.25;
-        const topK = Number.isFinite(S.lorebook_top_k) ? S.lorebook_top_k : 5;
-
-        const out = [];
-        const push = (t) => {
-            if (!t || typeof t !== 'string') return;
-            const v = t.trim();
-            if (!v) return;
-            if (!out.includes(v)) out.push(v);
-        };
-
-        if (window.ST_LORE?.searchSimilarByText) {
-            try {
-                const results = await window.ST_LORE.searchSimilarByText(queryText, minScore, topK);
-                if (Array.isArray(results)) {
-                    results.forEach(r => {
-                        if (r && typeof r.text === 'string') push(r.text);
-                        else if (typeof r === 'string') push(r);
-                    });
-                }
-            } catch (e) { console.warn('[Lorebook] ST_LORE.searchSimilarByText failed:', e); }
-        }
-
-        if (out.length === 0 && window.worldInfo?.searchByText) {
-            try {
-                const entries = await window.worldInfo.searchByText(queryText, { topK, minScore });
-                if (Array.isArray(entries)) {
-                    entries.forEach(e => push(e?.text || e?.content || e?.value || ''));
-                }
-            } catch (e) { console.warn('[Lorebook] worldInfo.searchByText failed:', e); }
-        }
-
-        if (out.length === 0 && window.Lorebook?.query) {
-            try {
-                const entries = await window.Lorebook.query({ text: queryText, topK, minScore });
-                if (Array.isArray(entries)) {
-                    entries.forEach(e => push(e?.text || e?.content || e?.value || ''));
-                }
-            } catch (e) { console.warn('[Lorebook] Lorebook.query failed:', e); }
-        }
-
-        if (out.length === 0) return '';
-
-        const joined = out.join('\n\n');
-        return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
-    } catch (e) {
-        console.warn('[Lorebook] Failed to build appendix:', e);
-        return '';
-    }
-}
-
-// Add near appendBlockToAssistant (new helper)
-// Replace previous helper
-function __createAssistantShellMessage() {
-    const ctx = USER.getContext();
-    const name2 = ctx?.name2 || 'Assistant';
-    return {
-        name: name2,
-        mes: '',
-        is_user: false,
-        is_system: false,
-        send_date: Date.now(),
-        force_avatar: ctx?.current_avatar || undefined,
-        swipes: [''],
-        swipe_id: 0,
-        extra: { gen_id: Date.now(), type: 'multi_stage' },
-    };
-}
-// Hard cancel helper (set every flag ST checks in various builds)
-function __cancelDefaultLLM(eventData) {
-    eventData.cancel = true;
-    eventData.skip = true;
-    eventData.abort = true;
-    eventData.preventDefault = true;
-    eventData.skipLLM = true;
-    eventData._consumedByMemoryEnhancement = true;
 }
 // Try to render a single message (SillyTavern internal compatibility)
 function __renderMessageByIndex(idx) {
@@ -645,105 +402,6 @@ function appendBlockToAssistant(msgIndex, blockLabel, content, opts = {}) {
 
     updateSystemMessageTableStatus();
 }
-
-
-// ADD THIS HELPER (place near other helpers, e.g. above onChatCompletionPromptReady)
-function __buildStmBase(eventData, promptContent, thinkingContent, stm) {
-    const S = USER.tableBaseSetting || {};
-    const { userName, charName } = getCurrentChatNames();
-    const fullChat = Array.isArray(USER.getContext()?.chat) ? USER.getContext().chat : [];
-    const keepPairs = stm > 0 ? Math.min(stm, Math.ceil(fullChat.length / 2)) : null;
-
-    // Build a filtered slice based on short term memory (assistant + preceding user)
-    let indices = [];
-    if (keepPairs === null) {
-        indices = fullChat.map((_, i) => i);
-    } else {
-        // Walk backwards collecting assistant messages and their preceding user
-        let assistants = 0;
-        for (let i = fullChat.length - 1; i >= 0 && assistants < keepPairs; i--) {
-            const m = fullChat[i];
-            if (m && m.is_user === false) {
-                assistants++;
-                indices.push(i);
-                // preceding user (if exists)
-                if (i - 1 >= 0 && fullChat[i - 1].is_user === true) indices.push(i - 1);
-            }
-        }
-        indices = Array.from(new Set(indices)).sort((a, b) => a - b);
-    }
-
-    // Fallback: if nothing collected, take all
-    if (indices.length === 0) indices = fullChat.map((_, i) => i);
-
-    // --- replace __applyNameMacros ---
-    const __applyNameMacros = (s) => {
-        const { userName, charName } = getCurrentChatNames();
-        return __expandTemplateMacros(s, {
-            user: userName,
-            char: charName
-        })
-            .replace(/<user>/gi, userName);
-    };
-
-    const stripReasoning = (text) => {
-        if (typeof text !== 'string') return '';
-        if (S.keep_reasoning_in_stmBase === true) return text;
-        return text.replace(/<criticalthinking>[\s\S]*?<\/criticalthinking>/gi, '');
-    };
-
-    const lines = [];
-
-    // Include any system/world-info messages from eventData.chat first (retain ordering there)
-    if (Array.isArray(eventData.chat)) {
-        eventData.chat.forEach(m => {
-            if (m.role === 'system') {
-                const body = m.content || m.mes || '';
-                if (body.trim()) lines.push(body.trim());
-            }
-        });
-    }
-
-    // Prepend injected thinking + table prompt content (only once)
-    const injectedBlocks = [thinkingContent, promptContent].filter(t => typeof t === 'string' && t.trim());
-    if (injectedBlocks.length) {
-        lines.push('### INJECTED CONTEXT START ###');
-        injectedBlocks.forEach(b => lines.push(applyNameMacros(b.trim())));
-        lines.push('### INJECTED CONTEXT END ###');
-    }
-
-    // Append conversation messages (user + assistant)
-    indices.forEach(i => {
-        const m = fullChat[i];
-        if (!m) return;
-        const raw = (typeof m.content === 'string' ? m.content : (typeof m.mes === 'string' ? m.mes : '')).trim();
-        if (!raw) return;
-
-        if (m.is_user === true) {
-            lines.push(`User(${userName}): ${applyNameMacros(raw)}`);
-        } else {
-            lines.push(`${charName || 'Assistant'}: ${applyNameMacros(stripReasoning(raw))}`);
-        }
-    });
-
-    // Add long-term summary (if exists) at tail to help stages
-    try {
-        const lts = getLongTermSummary();
-        if (lts) lines.push(`\n[LONG_TERM_SUMMARY]\n${applyNameMacros(lts.trim())}\n[/LONG_TERM_SUMMARY]`);
-    } catch { }
-
-    // Preserve any lorebook block already added inside system messages of eventData.chat
-    // (Already included above if present)
-
-    // Final base
-    const stmBase = replaceUserTag(lines.join('\n').replace(/\r/g, ''));
-    return stmBase;
-}
-const replaceInMessages = (msgs, regex, replacement = '') =>
-    msgs.map(m => ({
-        ...m,
-        content: typeof m.content === 'string' ? m.content.replace(regex, replacement) : m.content
-    }));
 
 
 function __toGlobalRegex(regexOrText) {
@@ -875,11 +533,7 @@ function __applyThinkingInjection(eventData) {
          }
         let { mp, tp } = extractInstructionsFromChat(eventData);
 
-       
         const wrapped = __wrapInstructionTag('thinkinginstructions', thinkingContent.trim()).replace('<anchor>', tp);
-        // eventData.chat.forEach(m => {
-        //     if (typeof m.content === 'string') m.content = __stripTagBlocksFromText(m.content, __MP_INSTRUCTION_TAGS);
-        // });
         if (lastUserIdx !== -1) {
             eventData.chat.forEach(m => {
                 if (typeof m.content === 'string') m.content = m.content.replace('<prompt>', wrapped)
@@ -897,22 +551,28 @@ function __applyMemoryInjection(eventData, promptContent) {
     try {
         const S = USER.tableBaseSetting || {};
         let deepCount = S.deep;
+        let deepCount2 = S.deep;
         let lastUserIdx = -1;
         for (let i = eventData.chat.length - 1; i >= 0; i--) {
             if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
         }
-
+        let lastAIdx = -1;
+        for (let i = eventData.chat.length - 1; i >= 0; i--) {
+            if (eventData.chat[i]?.role === 'assistant') { lastAIdx = i; deepCount2--; if (deepCount2 <= 0) break; }
+        }
         const wrapped = `<memory>\n${promptContent}\n</memory>`;
 
-
-        if (lastUserIdx !== -1) {
-            const prev = eventData.chat[lastUserIdx].content || '';
-            //const prevClean = __stripTagBlocksFromText(prev, __STAGE_INSTRUCTION_TAGS);
-            eventData.chat[lastUserIdx].content = `${wrapped}\n\n${prev}\n\n<prompt>`;
+        if (lastAIdx !== -1) {
+            const prev = eventData.chat[lastAIdx].content || '';
+            eventData.chat[lastAIdx].content = `${wrapped}\n\n<summary_sep>\n\n${prev}`;
         } else {
             const role = getMesRole() || 'system';
             eventData.chat.push({ role, content: wrapped });
         }
+        if (lastUserIdx !== -1) {
+            const prev = eventData.chat[lastUserIdx].content || '';
+            eventData.chat[lastUserIdx].content = `${prev}\n\n<prompt>`;
+        } 
     } catch (e) {
         console.warn('[ThinkingInjection] Failed to inject thinking content:', e);
     }
@@ -924,25 +584,24 @@ const __STAGE_INSTRUCTION_TAGS = Object.freeze([
     'summaryinstructions',
 ]);
 
-const __MP_INSTRUCTION_TAGS = Object.freeze([
-    'mpinstructions'
-]);
-
 const __TP_INSTRUCTION_TAGS = Object.freeze([
     'tpinstructions'
 ]);
 
+const __MP_INSTRUCTION_TAGS = Object.freeze([
+    'mpinstructions'
+]);
+
+const __NP_INSTRUCTION_TAGS = Object.freeze([
+    'npinstructions'
+]);
+
+const __SP_INSTRUCTION_TAGS = Object.freeze([
+    'spinstructions'
+]);
+
 function __escapeRegex(text) {
     return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function __buildTagBlockRegex(tagName) {
-    const t = __escapeRegex(String(tagName || '').trim());
-    // Matches:
-    // <tag>...</tag>
-    // < tag >...</ tag >
-    // <tag attr="x">...</tag>
-    return new RegExp(`<\\s*${t}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${t}\\s*>`, 'gi');
 }
 
 function __stripTagBlocksFromText(text, tags) {
@@ -956,23 +615,7 @@ function __stripTagBlocksFromText(text, tags) {
 
     let out = text;
 
-    // // 1) DOM pass (no early return)
-    // try {
-    //     const parser = new DOMParser();
-    //     const doc = parser.parseFromString(`<div id="__root__">${out}</div>`, 'text/html');
-    //     const root = doc.getElementById('__root__');
-
-    //     if (root) {
-    //         list.forEach(tag => {
-    //             root.querySelectorAll(tag).forEach(node => node.remove());
-    //         });
-    //         out = root.innerHTML;
-    //     }
-    // } catch {
-    //     // keep original `out`
-    // }
-
-    // 2) Regex pass (always run)
+    // Regex pass
     const escapeRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     for (let pass = 0; pass < 20; pass++) {
         let changed = false;
@@ -991,7 +634,7 @@ function __stripTagBlocksFromText(text, tags) {
         if (!changed) break;
     }
 
-    // 3) Orphan tag cleanup
+    // Orphan tag cleanup
     out = out.replace(
         /<\/?\s*(thinkinginstructions|maininstructions|narrationinstructions|summaryinstructions)\b[^>]*>/gi,
         ''
@@ -1000,45 +643,11 @@ function __stripTagBlocksFromText(text, tags) {
     return out;
 }
 
-function __stripBlocksInPlace(messages, tags) {
-    if (!messages) return messages;
-
-    if (typeof messages === 'string') {
-        return __stripTagBlocksFromText(messages, tags);
-    }
-
-    if (Array.isArray(messages)) {
-        messages.forEach(m => {
-            if (!m) return;
-            if (typeof m.content === 'string') m.content = __stripTagBlocksFromText(m.content, tags);
-            if (typeof m.mes === 'string') m.mes = __stripTagBlocksFromText(m.mes, tags);
-        });
-        return messages;
-    }
-
-    if (typeof messages === 'object') {
-        if (typeof messages.content === 'string') messages.content = __stripTagBlocksFromText(messages.content, tags);
-        if (typeof messages.mes === 'string') messages.mes = __stripTagBlocksFromText(messages.mes, tags);
-        return messages;
-    }
-
-    return messages;
-}
-
 function __wrapInstructionTag(tagName, content) {
     const tag = String(tagName || '').trim();
     const bodyRaw = String(content ?? '');
     const body = __stripTagBlocksFromText(bodyRaw, tagName).trim();
     return `<${tag}>\n${body}\n</${tag}>`;
-}
-
-function __promptBaseForStage(stmBase2) {
-    const copy = Array.isArray(stmBase2)
-        ? __toPromptChat(stmBase2)
-        : (typeof stmBase2 === 'string' ? [{ role: 'system', content: stmBase2 }] : []);
-
-    let copy2 = __stripBlocksInPlace(copy, __STAGE_INSTRUCTION_TAGS);
-    return copy2;
 }
 
 // Strict prompt copy: only role + string content, no shared references
@@ -1074,14 +683,6 @@ function flattenChat(chat) {
         .join('\n\n');
     return flattened;
 }
-function __toPromptChat(chat) {
-    if (!Array.isArray(chat)) return [];
-    return chat.map(m => {
-        const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
-        const raw = typeof m?.content === 'string' ? m.content : (typeof m?.mes === 'string' ? m.mes : '');
-        return { role, content: raw };
-    });
-}
 
 function splitMpInstructions(text) {
     const re = /<mpinstructions\b[^>]*>([\s\S]*?)<\/mpinstructions>/gi;
@@ -1092,7 +693,33 @@ function splitMpInstructions(text) {
     });
     return { rest, blocks, combined: blocks.join('\n\n') };
 }
-
+function splitNpInstructions(text) {
+    const re = /<npinstructions\b[^>]*>([\s\S]*?)<\/npinstructions>/gi;
+    const blocks = [];
+    const rest = text.replace(re, (_, inner) => {
+        blocks.push(inner);
+        return '';
+    });
+    return { rest, blocks, combined: blocks.join('\n\n') };
+}
+// Drop everything up to and including the <summary_sep> marker, keeping only what is below it.
+// The <memory> block is injected above that marker, so the summary stage can skip it.
+// If the marker is absent, the text is returned unchanged.
+function __cutBeforeSummarySep(text) {
+    if (typeof text !== 'string' || !text) return text;
+    const m = /<summary_sep\s*>/i.exec(text);
+    if (!m) return text;
+    return text.slice(m.index + m[0].length).replace(/^\s+/, '');
+}
+function splitSpInstructions(text) {
+    const re = /<spinstructions\b[^>]*>([\s\S]*?)<\/spinstructions>/gi;
+    const blocks = [];
+    const rest = text.replace(re, (_, inner) => {
+        blocks.push(inner);
+        return '';
+    });
+    return { rest, blocks, combined: blocks.join('\n\n') };
+}
 // NEW: Post-default multi-stage runner that updates ONLY the last assistant message
 async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex) {
     const S = USER.tableBaseSetting || {};
@@ -1187,13 +814,14 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
             mainOnlyTableEditPrompt,
         ].filter(Boolean).join('\n\n');
         mainPrompt = __applyNameMacros(mainPrompt);
-        const { rest, blocks, combined } = splitMpInstructions(stmBase);
+        let stmBase2 = __stripTagBlocksFromText(stmBase, __NP_INSTRUCTION_TAGS).trim();
+        stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
+        const { rest, blocks, combined } = splitMpInstructions(stmBase2);
         const filledPrompt = mainPrompt.replace('<anchor>', () => combined);
         const wrapped = __wrapInstructionTag('maininstructions', filledPrompt);
 
         let mainPromptA = rest.replace('<prompt>', () => wrapped);
 
-        //mainPromptA=applyReplaceInPlace(mainPromptA, /<_beat>[\s\S]*?<\/_beat>/gi, '');
         // MAIN stage: sanitize returned content before reusing in later stages
         const { text: mainText } = await callStageWithRetry('main', mainPromptA, 'main');
         mainResp = __stripTagBlocksFromText(mainText || '', __STAGE_INSTRUCTION_TAGS).trim();
@@ -1214,9 +842,16 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
             })
         ].filter(Boolean).join('\n\n');
         narrationPrompt = __applyNameMacros(narrationPrompt);
-        let narrationPromptA = stmBase + '\n' + __wrapInstructionTag('narrationinstructions', narrationPrompt);
+        let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
+        stmBase2 = __stripTagBlocksFromText(stmBase2, __SP_INSTRUCTION_TAGS).trim();
+        const { rest, blocks, combined } = splitNpInstructions(stmBase2);
+        const filledPrompt = narrationPrompt.replace('<anchor>', () => combined);
+        const wrapped = __wrapInstructionTag('narrationinstructions', filledPrompt);
 
-        narrationPromptA=applyReplaceInPlace(narrationPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
+        let narrationPromptA = rest.replace('<prompt>', () => wrapped);
+        
+
+        // narrationPromptA=applyReplaceInPlace(narrationPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
         // NARRATION stage: sanitize returned content before summary stage
         const { text: narrationText } = await callStageWithRetry('narration', narrationPromptA, 'narration');
         narrationResp = __stripTagBlocksFromText(narrationText || '', __STAGE_INSTRUCTION_TAGS).trim();
@@ -1225,40 +860,62 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
     
     // SUMMARY (store only)
     if (longTermSummaryTpl) {
-        const ui = __getLastUserMessageIndex();
-        const chatArr = USER.getContext()?.chat || [];
-        const lastUserMessage = ui !== -1
-            ? (typeof chatArr[ui]?.content === 'string'
-                ? chatArr[ui].content
-                : (typeof chatArr[ui]?.mes === 'string' ? chatArr[ui].mes : ''))
-            : '';
+        // const ui = __getLastUserMessageIndex();
+        // const chatArr = USER.getContext()?.chat || [];
+        // const lastUserMessage = ui !== -1
+        //     ? (typeof chatArr[ui]?.content === 'string'
+        //         ? chatArr[ui].content
+        //         : (typeof chatArr[ui]?.mes === 'string' ? chatArr[ui].mes : ''))
+        //     : '';
 
-        let summaryPrompt = [
-            `<PREVIOUS_SUMMARY>\n${previousSummary || '(none)'}\n</PREVIOUS_SUMMARY>`,
-            expand(longTermSummaryTpl, {
+        // let summaryPrompt = [
+        //     `<PREVIOUS_SUMMARY>\n${previousSummary || '(none)'}\n</PREVIOUS_SUMMARY>`,
+        //     expand(longTermSummaryTpl, {
+        //         user: globalNames.userName,
+        //         char: globalNames.charName,
+        //         narration: narrationResp,
+        //         thinking: thinking_content, 
+        //         main: __stripTableEditBlocks(mainResp)
+        //     })
+        // ].filter(Boolean).join('\n\n');
+
+        let summaryPrompt = [           
+        expand(longTermSummaryTpl, {
                 user: globalNames.userName,
                 char: globalNames.charName,
                 narration: narrationResp,
-                thinking: thinking_content, 
+                thinking: thinking_content,
                 main: __stripTableEditBlocks(mainResp)
             })
         ].filter(Boolean).join('\n\n');
-        summaryPrompt = __applyNameMacros(summaryPrompt);
-        let summaryPromptA = stmBase + '\n' + __wrapInstructionTag('summaryinstructions', summaryPrompt);
+        summaryPrompt = __applyNameMacros(summaryPrompt);        
+        let stmBase2 = __stripTagBlocksFromText(stmBase, __MP_INSTRUCTION_TAGS).trim();
+        stmBase2 = __stripTagBlocksFromText(stmBase2, __NP_INSTRUCTION_TAGS).trim();
+        const { rest, blocks, combined } = splitSpInstructions(stmBase2);
+        const filledPrompt = summaryPrompt.replace('<anchor>', () => combined);
+        const wrapped = __wrapInstructionTag('summaryinstructions', filledPrompt);
 
-        summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
-        summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sex>[\s\S]*?<\/_sex>/gi, '');
+        // Summary stage skips the injected <memory> block: keep only what is below <summary_sep>
+        let summaryPromptA = __cutBeforeSummarySep(rest).replace('<prompt>', () => wrapped);
 
-        const { text: summaryRaw } = await callStageWithRetry('summary', summaryPromptA, 'main');
-        const summaryResp = __stripTagBlocksFromText(summaryRaw || '', __STAGE_INSTRUCTION_TAGS).trim();
-        updateLongTermSummary({
-            narration: narrationResp,
-            thinking: '',
-            main: mainResp,
-            summary: summaryResp,
-            userMessage: lastUserMessage,
-            assistantIndex
-        });
+        const { text: summaryText } = await callStageWithRetry('summary', summaryPromptA, 'summary');
+        summaryResp = __stripTagBlocksFromText(summaryText || '', __STAGE_INSTRUCTION_TAGS).trim();
+        appendBlockToAssistant(assistantIndex, 'summary', summaryResp || '(no summary)', { triggerTableEdit: true });
+        // let summaryPromptA = stmBase + '\n' + __wrapInstructionTag('summaryinstructions', summaryPrompt);
+
+        // // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sexd>[\s\S]*?<\/_sexd>/gi, '');
+        // // summaryPromptA=applyReplaceInPlace(summaryPromptA, /<_sex>[\s\S]*?<\/_sex>/gi, '');
+
+        // const { text: summaryRaw } = await callStageWithRetry('summary', summaryPromptA, 'main');
+        // const summaryResp = __stripTagBlocksFromText(summaryRaw || '', __STAGE_INSTRUCTION_TAGS).trim();
+        // updateLongTermSummary({
+        //     narration: narrationResp,
+        //     thinking: '',
+        //     main: mainResp,
+        //     summary: summaryResp,
+        //     userMessage: lastUserMessage,
+        //     assistantIndex
+        // });
     }
 
     // At the end of __runPostDefaultMultiStage:
@@ -1266,38 +923,6 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
     try { await updateSheetsView(assistantIndex); } catch { }
     // Reset state to avoid accumulation on next assistant message
     window.__stm_ms_state.pendingMultiStage = null;
-}
-// Build RAG "past events" text for current user message
-async function __buildPastEventsFromRag(eventData) {
-    try {
-        if (!USER.tableBaseSetting?.enable_rag || !window.ST_RAG?.searchSimilarByText) return '';
-
-        // Find latest user message used to build this prompt
-        let lastUserIdx = -1;
-        for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx === -1) return '';
-
-        const userText = eventData.chat[lastUserIdx]?.content || '';
-        const threshold = typeof USER.tableBaseSetting?.rag_similarity === 'number'
-            ? USER.tableBaseSetting.rag_similarity
-            : 0.25;
-
-        const results = await window.ST_RAG.searchSimilarByText(userText, threshold);
-        if (!Array.isArray(results) || results.length === 0) return '';
-
-        // Concatenate only stripped text (no headers, no labels)
-        const joined = results
-            .map(r => __stripCriticalAndInfoBlocks(r?.text || '').trim())
-            .filter(Boolean)
-            .join('\n\n');
-
-        return joined || '';
-    } catch (e) {
-        console.warn('[RAG] Failed to build past events block:', e);
-        return '';
-    }
 }
 
 // === MODIFY: initTableDataWithRag -> use stored long-term summary instead of RAG for {{long_term_memory}} ===
@@ -1729,10 +1354,6 @@ function isTableEditStrChanged(chat, matches) {
     return true;
 }
 
-function clearEmpty() {
-    DERIVED.any.waitingTable.forEach(table => table.clearEmpty());
-}
-
 export function handleEditStrInMessage(chat, mesIndex = -1, ignoreCheck = false) {
     parseTableEditTag(chat, mesIndex, ignoreCheck);
     updateSystemMessageTableStatus();
@@ -1858,15 +1479,6 @@ function classifyParams(param) {
     return action;
 }
 
-function executeTableEditTag(chat, mesIndex = -1, ignoreCheck = false) {
-    if (mesIndex !== -1) {
-        const { index, chat: nextChat } = findNextChatWhitTableData(mesIndex);
-        if (index !== -1) handleEditStrInMessage(nextChat, index, true);
-    }
-}
-
-function dryRunExecuteTableEditTag() { }
-
 export function getTableEditActionsStr() {
     const tableEditActionsStr = DERIVED.any.tableEditActions
         .filter(action => action.able && action.type !== 'Comment')
@@ -1906,11 +1518,6 @@ function getMesRole() {
    - UI messages remain intact
 ----------------------------------------------------------- */
 
-function __stripCriticalThinkingBlocks(text) {
-    if (typeof text !== 'string') return text;
-    return text.replace(/<criticalthinking>[\s\S]*?<\/criticalthinking>/gi, '').trim();
-}
-
 function __collectLastCriticalThinkingSections(chatArr, count) {
     if (!Array.isArray(chatArr) || count <= 0) return [];
     const collected = [];
@@ -1931,17 +1538,6 @@ function __collectLastCriticalThinkingSections(chatArr, count) {
     return collected.reverse();
 }
 
-function __buildThinkingPromptOverride(latestSection) {
-    try {
-        let tpl = USER.tableBaseSetting?.thinking_template || '';
-        if (!tpl || typeof tpl !== 'string') return '';
-        const replaced = tpl.replace('<previousthinking>', latestSection || '');
-        return replaceUserTag(replaced);
-    } catch (e) {
-        EDITOR.error('思考提示词构建失败', e.message, e);
-        return '';
-    }
-}
 function __hasAnyPriorUserMessage(idx) {
     try {
         const chat = USER.getContext()?.chat || [];
@@ -1976,23 +1572,18 @@ async function onMessageReceived(chat_id) {
 
     const st = window.__stm_ms_state;
     const assistantContent = msg.mes;
-    //st.pendingMultiStage.stmBase.push({ role: 'assistant', content: assistantContent });
-    
+
     const S = USER.tableBaseSetting || {};
-    const ctx = USER.getContext();
     const enableMain = S.enable_main_stage !== false;
     if (!enableMain) {
-       
-
         try {
             handleEditStrInMessage(msg, idx, true);
             console.log("tableedit applied");
-            
         }
         catch (e) {
             console.warn('table edit parse failed:', e);
         }
-        
+
         updateSheetsView();
         return;
     }
@@ -2015,21 +1606,7 @@ async function onMessageReceived(chat_id) {
         }
     }
     // NEW: guard against re-entrancy caused by our own CHARACTER_MESSAGE_RENDERED emissions
-    
     return;
-
-    // Legacy path
-    if (USER.tableBaseSetting.step_by_step === true && USER.getContext().chat.length > 2) {
-        TableTwoStepSummary("auto");
-    } else {
-        if (USER.tableBaseSetting.isAiWriteTable === false) return;
-        try {
-            handleEditStrInMessage(msg, idx);
-        } catch (error) {
-            EDITOR.error("记忆插件：表格自动更改失败\n原因：", error.message, error);
-        }
-    }
-    updateSheetsView();
 }
 
 
@@ -2103,12 +1680,8 @@ async function onChatCompletionPromptReady(eventData) {
         }
 
         // Inject THINKING into outgoing chat for default LLM
-        __applyThinkingInjection(eventData);     
-        
-       
-        
-        // Sheets will be updated after post-default multi-stage completes
-        updateSheetsView();
+        __applyThinkingInjection(eventData);
+
         // Sheets will be updated after post-default multi-stage completes
         updateSheetsView();
     } catch (error) {
@@ -2118,83 +1691,6 @@ async function onChatCompletionPromptReady(eventData) {
 }
 
 
-/**
- * Deep copy chat array (messages can include nested objects, Maps/Sets, Dates, etc.).
- * - Prefer structuredClone when available.
- * - Fallback supports circular refs and common built-in types.
- * - Functions, DOM Nodes, and Window are returned by reference.
- */
-function __deepCopyChat(chat) {
-    if (!Array.isArray(chat)) return [];
-    return chat.map(m => {
-        const role = m?.role || (m?.is_user ? 'user' : (m?.is_system ? 'system' : 'assistant'));
-        // Prefer explicit `content`, fall back to `mes`, ensure string
-        const raw = typeof m?.content === 'string'
-            ? m.content
-            : (typeof m?.mes === 'string' ? m.mes : '');
-        return { role, content: raw };
-    });
-}
-
-function __deepCloneFallback(value, seen = new WeakMap()) {
-    if (value === null || typeof value !== 'object') return value;
-    if (seen.has(value)) return seen.get(value);
-
-    // DOM/Window guards (keep references)
-    if (typeof Node !== 'undefined' && value instanceof Node) return value;
-    if (typeof Window !== 'undefined' && value instanceof Window) return value;
-
-    // Dates, RegExps
-    if (value instanceof Date) return new Date(value.getTime());
-    if (value instanceof RegExp) return new RegExp(value.source, value.flags);
-
-    // Map / Set
-    if (value instanceof Map) {
-        const m = new Map();
-        seen.set(value, m);
-        value.forEach((v, k) => m.set(__deepCloneFallback(k, seen), __deepCloneFallback(v, seen)));
-        return m;
-    }
-    if (value instanceof Set) {
-        const s = new Set();
-        seen.set(value, s);
-        value.forEach(v => s.add(__deepCloneFallback(v, seen)));
-        return s;
-    }
-
-    // ArrayBuffer / TypedArrays / DataView
-    if (value instanceof ArrayBuffer) return value.slice(0);
-    if (ArrayBuffer.isView(value)) {
-        const ctor = value.constructor;
-        return new ctor(value);
-    }
-    if (value instanceof DataView) {
-        return new DataView(value.buffer.slice(0), value.byteOffset, value.byteLength);
-    }
-
-    // Arrays
-    if (Array.isArray(value)) {
-        const arr = new Array(value.length);
-        seen.set(value, arr);
-        for (let i = 0; i < value.length; i++) {
-            arr[i] = __deepCloneFallback(value[i], seen);
-        }
-        return arr;
-    }
-
-    // Plain/Object-like (preserve prototype)
-    const proto = Object.getPrototypeOf(value);
-    const obj = Object.create(proto);
-    seen.set(value, obj);
-
-    for (const key of Object.keys(value)) {
-        obj[key] = __deepCloneFallback(value[key], seen);
-    }
-    for (const sym of Object.getOwnPropertySymbols(value)) {
-        obj[sym] = __deepCloneFallback(value[sym], seen);
-    }
-    return obj;
-}
 /**
  * 宏获取提示词
  */
@@ -2228,14 +1724,6 @@ function getMacroTablePrompt() {
     }
 }
 
-function trimString(str) {
-    const str1 = str.trim();
-    if (!str1.startsWith("<!--") || !str1.endsWith("-->")) {
-        editErrorInfo.forgotCommentTag = true;
-    }
-    return str1.replace(/^\s*<!--|-->?\s*$/g, "").trim();
-}
-
 export function getTableEditTag(mes) {
     const regex = /<tableedit>(.*?)<\/tableedit>/gs;
     const matches = [];
@@ -2246,24 +1734,7 @@ export function getTableEditTag(mes) {
     return { matches };
 }
 
-// 获取最新 critical thinking（旧逻辑保留供兼容）
-function getLatestAssistantCriticalThinkingSection() {
-    try {
-        const chat = USER.getContext().chat || [];
-        for (let i = chat.length - 1; i >= 0; i--) {
-            const c = chat[i];
-            if (c && c.is_user === false && typeof c.mes === 'string') {
-                const match = c.mes.match(/<criticalthinking>[\s\S]*?<\/criticalthinking>/i);
-                if (match && match[0]) return match[0];
-            }
-        }
-    } catch (e) {
-        console.error('Failed to extract latest <criticalthinking> section:', e);
-    }
-    return '';
-}
 const __applyNameMacros = (s) => {
-    //const { userName, charName } = getCurrentChatNames();
     return s
         .replace(/{{user}}/gi, globalNames.userName)
         .replace(/{{char}}/gi, globalNames.charName);
@@ -2274,7 +1745,6 @@ function initThinkingData(eventData) {
         const S = USER.tableBaseSetting || {};
         const enableThinking = S.enable_thinking_stage !== false;
         let thinkingTpl = enableThinking ? (S.thinking_template || '').trim() : '';
-        //if (!tpl || typeof tpl !== 'string') return '';
         // Critical thinking memory (CRM) count
         const crmCount = parseInt(
             USER.tableBaseSetting?.critical_thinking_memory ??
@@ -2461,22 +1931,6 @@ jQuery(async () => {
         ext_exportAllTablesAsJson,
         VERSION,
     };
-
-    //// 原本的版本检查（如需改为安全模式，可替换为 try/catch 包裹）
-    //fetch("http://api.muyoo.com.cn/check-version", {
-    //    method: 'POST',
-    //    headers: { 'Content-Type': 'application/json' },
-    //    body: JSON.stringify({ clientVersion: VERSION, user: USER.getContext().name1 })
-    //}).then(res => res.json()).then(res => {
-    //    if (res.success) {
-    //        if (!res.isLatest) {
-    //            $("#tableUpdateTag").show();
-    //            $("#setting_button_new_tag").show();
-    //        }
-    //        if (res.toastr) EDITOR.warning(res.toastrText);
-    //        if (res.message) $("#table_message_tip").html(res.message);
-    //    }
-    //}).catch(e => console.warn('[Memory Enhancement] 版本检查失败:', e));
 
     $('.extraMesButtons').append('<div title="查看表格" class="mes_button open_table_by_id">表格</div>');
 
