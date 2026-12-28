@@ -1677,7 +1677,12 @@ async function onChatCompletionPromptReady(eventData) {
         const enableMain = S.enable_main_stage !== false;
         if (enableMain) {
             stmBaseA.forEach(m => {
-                if (typeof m.content === 'string') m.content = `<previousmessage>\n${m.content}\n</previousmessage>`;
+                if (typeof m.content !== 'string') return;
+                // Tag every message with its speaker. Without this the flattened prompt has no
+                // speaker attribution at all, so the stages cannot tell the user's messages from
+                // the assistant's and attribute the assistant's own theses/questions to the user.
+                const role = m.role === 'user' ? 'user' : (m.role === 'system' ? 'system' : 'assistant');
+                m.content = `<previousmessage role="${role}">\n${m.content}\n</previousmessage role="${role}>`;
             });
             let lastUserIdx = -1;
             for (let i = eventData.chat.length - 1; i >= 0; i--) {
@@ -1685,7 +1690,7 @@ async function onChatCompletionPromptReady(eventData) {
             }
             if (lastUserIdx !== -1) {
                 let lastContent = eventData.chat[lastUserIdx].content.replace(/<previousmessage>/gi, '').replace(/<\/previousmessage>/gi, '');
-                lastContent = `<lastusermessage>\n${lastContent}\n</lastusermessage>`;
+                lastContent = `<lastusermessage role="user">\n${lastContent}\n</lastusermessage role="user">`;
                 stmBaseA[lastUserIdx].content = lastContent;
             }
             let stmBase2 = __stripTagBlocksFromText(flattenChat(stmBaseA), __STAGE_INSTRUCTION_TAGS).trim();
