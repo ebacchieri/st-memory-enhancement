@@ -580,11 +580,38 @@ function __applyMemoryInjection(eventData, promptContent) {
         for (let i = eventData.chat.length - 1; i >= 0; i--) {
             if (eventData.chat[i]?.role === 'assistant') { lastAIdx = i; deepCount2--; if (deepCount2 <= 0) break; }
         }
+        let lastAIdx2 = -1;
+        for (let i = eventData.chat.length - 1; i >= 0; i--) {
+            if (eventData.chat[i]?.role === 'assistant') { lastAIdx2 = i; break; }
+        }
         const wrapped = `<memory>\n${promptContent}\n</memory>`;
 
         if (lastAIdx !== -1) {
-            const prev = eventData.chat[lastAIdx].content || '';
-            eventData.chat[lastAIdx].content = `${wrapped}\n\n</summary_sep>\n\n${prev}`;
+            if (lastAIdx2 > lastAIdx) {
+                const prev = eventData.chat[lastAIdx].content || '';
+                eventData.chat[lastAIdx].content = `${wrapped}\n\n${prev}`;
+                const prev2 = eventData.chat[lastAIdx2].content || '';
+                // Put the closing separator right before the <InfoBlock> text of the last
+                // assistant message, so the cut keeps <InfoBlock> and everything after it.
+                // If there is no <InfoBlock>, keep the old behavior (prepend).
+                const infoIdx = prev2.search(/<InfoBlock\b/i);
+                eventData.chat[lastAIdx2].content = infoIdx === -1
+                    ? `</summary_sep>\n\n${prev2}`
+                    : `${prev2.slice(0, infoIdx)}</summary_sep>\n${prev2.slice(infoIdx)}`;
+            }
+            else {
+                const prev = eventData.chat[lastAIdx].content || '';
+                eventData.chat[lastAIdx].content = `${wrapped}\n\n${prev}`;
+                const prev2 = eventData.chat[lastAIdx].content || '';
+                // Put the closing separator right before the <InfoBlock> text of the last
+                // assistant message, so the cut keeps <InfoBlock> and everything after it.
+                // If there is no <InfoBlock>, keep the old behavior (prepend).
+                const infoIdx = prev2.search(/<InfoBlock\b/i);
+                eventData.chat[lastAIdx].content = infoIdx === -1
+                    ? `</summary_sep>\n\n${prev2}`
+                    : `${prev2.slice(0, infoIdx)}</summary_sep>\n${prev2.slice(infoIdx)}`;
+            }
+
         } else {
             const role = getMesRole() || 'system';
             eventData.chat.push({ role, content: wrapped });
