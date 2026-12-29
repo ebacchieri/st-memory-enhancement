@@ -549,7 +549,7 @@ function __applyThinkingInjection(eventData) {
 
         let lastUserIdx = -1;
         for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; break; }
+            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
         }
         let { mp, tp, np, sp } = extractInstructionsFromChat(eventData);
 
@@ -571,10 +571,10 @@ function __applyMemoryInjection(eventData, promptContent) {
     try {
         const S = USER.tableBaseSetting || {};
         let deepCount = S.deep;
-        let deepCount2 = S.deep;
+        let deepCount2 = S.short_term_memory;
         let lastUserIdx = -1;
         for (let i = eventData.chat.length - 1; i >= 0; i--) {
-            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; break; }
+            if (eventData.chat[i]?.role === 'user') { lastUserIdx = i; deepCount--; if (deepCount <= 0) break; }
         }
         let lastAIdx = -1;
         for (let i = eventData.chat.length - 1; i >= 0; i--) {
@@ -951,11 +951,12 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
 async function initTableDataWithRag(eventData) {
     const template = USER.tableBaseSetting.message_template || '';
     const { memoryTemplate, mainTableEditTemplate } = __splitMessageTemplateForStages(template);
-    const S = USER.tableBaseSetting || {};
-    let deepCount = S.deep;
+
     const piece =
         (BASE.getReferencePiece && BASE.getReferencePiece()) ||
         (function () {
+            const S = USER.tableBaseSetting || {};
+            let deepCount = S.short_term_memory;
             const chat = USER.getContext()?.chat || [];
             for (let i = chat.length - 1; i >= 0; i--) {
                 if (chat[i]?.hash_sheets) {
