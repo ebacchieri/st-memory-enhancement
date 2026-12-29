@@ -947,6 +947,34 @@ async function __runPostDefaultMultiStage(stmBase, thinking_raw, assistantIndex)
     window.__stm_ms_state.pendingMultiStage = null;
 }
 
+/**
+ * Drop the last `count` memory rows from a table export produced by
+ * _migrateAndExportFullMemoryTable (lines joined by '\n').
+ * Layout per sheet: "[i:Name]" marker line, then the column header line, then data rows.
+ * Only data rows are counted; marker/header/blank lines are never removed.
+ */
+function __cutLastMemoryRows(tableData, count) {
+    if (typeof tableData !== 'string' || !tableData) return tableData;
+    const n = Math.max(0, parseInt(count, 10) || 0);
+    if (n <= 0) return tableData;
+
+    const lines = tableData.split('\n');
+    const dataRows = [];
+    let expectHeader = false;
+    for (let i = 0; i < lines.length; i++) {
+        const t = lines[i].trim();
+        if (!t) continue;
+        if (/^\[\d+:[^\]]*\]$/.test(t)) { expectHeader = true; continue; }
+        if (expectHeader) { expectHeader = false; continue; }   // column header line
+        dataRows.push(i);
+    }
+    if (!dataRows.length) return tableData;
+
+    const drop = new Set(dataRows.slice(-n));
+    return lines.filter((_, i) => !drop.has(i)).join('\n');
+}
+
+
 // === MODIFY: initTableDataWithRag -> use stored long-term summary instead of RAG for {{long_term_memory}} ===
 async function initTableDataWithRag(eventData) {
     const template = USER.tableBaseSetting.message_template || '';
@@ -977,6 +1005,9 @@ async function initTableDataWithRag(eventData) {
             tableData = getTablePromptByPiece(piece, false);
         }
     }
+    // The most recent `short_term_memory` events are still inside the short-term window,
+    // so repeating them in the table is redundant.
+    tableData = __cutLastMemoryRows(tableData, USER.tableBaseSetting?.short_term_memory);
 
     // Previously: fetch ragText and inject into {{long_term_memory}}.
     // Now: use persistent long-term summary (branch-based).
